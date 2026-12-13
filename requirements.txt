@@ -1,0 +1,6 @@
+Pillow>=11,<14
+pystray>=0.19.5,<1
+fissix>=24.4.24
+pywin32>=307
+pyinstaller>=6.11,<7
+
