@@ -1,0 +1,256 @@
+"本机 Streamable HTTP MCP 服务"
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import hmac
+import json
+from pathlib import Path
+import secrets
+import threading
+
+from creator_platform.mcp import PORTAL_SCHEMAS, PORTAL_TOOLS, call_portal_tool
+from game_testing.options import WORLD_OPTIONS_SCHEMA
+from game_testing.commands import EXTRA_GAME_TOOLS, GAME_TEST_ACTIONS
+from performance.commands import PERFORMANCE_ACTIONS, PERFORMANCE_TOOLS
+from desktop_tools.python_test import execute_local_python
+from desktop_tools.project_files import list_project_file_categories, list_project_files, project_text, write_project_text
+
+PORT = 8765
+VERSION = "2025-06-18"
+POSITION_SCHEMA = {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 3, "maxItems": 3,
+                   "description": "仅结构文件适用。局部坐标 [x, y, z]，指定时只处理该方块的方块实体 NBT"}
+PROJECT_FILE_TOOLS = (
+    {"name": "list_project_file_categories", "description": "查看当前作品实际包含的可编辑游戏文件分类和数量",
+     "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]},
+     "annotations": {"readOnlyHint": True}},
+    {"name": "list_project_files", "description": "列出行为包与资源包中的游戏文件，可用分类名称或 kind 筛选。包括结构、实体、物品、方块、动画、脚本等",
+     "inputSchema": {"type": "object", "properties": {"id": {"type": "string"},
+                     "kind": {"type": "string", "description": "示例 structure、entities、方块。可先调用 list_project_file_categories"}},
+                     "required": ["id"]}, "annotations": {"readOnlyHint": True}},
+    {"name": "read_project_file", "description": "按作品相对路径读取游戏文件。结构返回 SNBT，可传 position 仅读取单个方块实体，支持字符分页",
+     "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}, "path": {"type": "string"},
+                     "position": POSITION_SCHEMA, "offset": {"type": "integer", "minimum": 0},
+                     "limit": {"type": "integer", "minimum": 1, "maximum": 262144}}, "required": ["id", "path"]},
+     "annotations": {"readOnlyHint": True}},
+    {"name": "write_project_file", "description": "校验后写回现有游戏文件。结构可用 position 单独编辑方块实体，提供 find 时只替换唯一匹配",
+     "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}, "path": {"type": "string"},
+                     "position": POSITION_SCHEMA, "revision": {"type": "string"}, "find": {"type": "string"},
+                     "text": {"type": "string"}}, "required": ["id", "path", "text"]}},
+)
+PROJECT_FILE_NAMES = {tool["name"] for tool in PROJECT_FILE_TOOLS}
+TOOLS = (
+    {"name": "execute_local_python", "description": "在菜单内置的 Python 中运行本机脚本，返回输出和退出状态。提供代码或本地绝对 .py 路径，无需启动游戏",
+     "inputSchema": {"type": "object", "properties": {"code": {"type": "string", "maxLength": 32768},
+                     "path": {"type": "string"}, "timeout": {"type": "integer", "minimum": 1, "maximum": 120, "default": 20}},
+                     "oneOf": [{"required": ["code"]}, {"required": ["path"]}]}},
+    {"name": "list_projects", "description": "按名称或 ID 搜索作品库",
+     "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}}},
+     "annotations": {"readOnlyHint": True}},
+    {"name": "get_project", "description": "查看作品类型、更新时间和目录",
+     "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]},
+     "annotations": {"readOnlyHint": True}},
+    {"name": "preview_export", "description": "预览作品导出范围及 Python 文件清理数量",
+     "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}, "packs_only": {"type": "boolean"}},
+                     "required": ["id"]},
+     "annotations": {"readOnlyHint": True}},
+    {"name": "launch_game_test", "description": "按作品 ID 启动网易版独立本地游戏测试，地图和附加包均可用 addon_ids 额外加载附加包",
+     "inputSchema": {"type": "object", "properties": {"id": {"type": "string"},
+                     "addon_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 16},
+                     "player": {"type": "string", "maxLength": 64}, "debug": {"type": "boolean"},
+                     "world_options": WORLD_OPTIONS_SCHEMA}, "required": ["id"]}},
+    {"name": "list_game_tests", "description": "查询本工具界面与 MCP 启动的测试会话及日志路径",
+     "inputSchema": {"type": "object", "properties": {}}, "annotations": {"readOnlyHint": True}},
+    {"name": "get_current_game_test", "description": "返回菜单最近启动且仍在运行的游戏测试，可获取会话 ID、PID、游戏程序和日志路径。没有运行中的会话时返回 null",
+     "inputSchema": {"type": "object", "properties": {}}, "annotations": {"readOnlyHint": True}},
+    {"name": "read_game_test_log", "description": "读取测试会话最近的游戏日志或调试执行结果",
+     "inputSchema": {"type": "object", "properties": {"session_id": {"type": "string"},
+                     "source": {"enum": ["game", "debug"]}, "limit": {"type": "integer", "minimum": 1, "maximum": 500},
+                     "python_json_only": {"type": "boolean"}, "python_only": {"type": "boolean"}},
+                     "required": ["session_id"]},
+     "annotations": {"readOnlyHint": True}},
+    {"name": "hot_reload_game_python", "description": "同步 Python 改动并热更客户端和服务端对应脚本，返回两端结果",
+     "inputSchema": {"type": "object", "properties": {"session_id": {"type": "string"}}, "required": ["session_id"]}},
+    {"name": "reload_game_world", "description": "同步当前测试的行为包和资源包后，重新加载测试存档",
+     "inputSchema": {"type": "object", "properties": {"session_id": {"type": "string"}}, "required": ["session_id"]}},
+    {"name": "execute_game_python", "description": "在已开启调试的本地测试会话中运行 Python 2.7 代码",
+     "inputSchema": {"type": "object", "properties": {"session_id": {"type": "string"},
+                     "side": {"enum": ["client", "server"]}, "code": {"type": "string", "maxLength": 32768}},
+                     "required": ["session_id", "side", "code"]}},
+) + PROJECT_FILE_TOOLS + EXTRA_GAME_TOOLS + PERFORMANCE_TOOLS + PORTAL_TOOLS
+
+
+def project_info(project):
+    return {"id": project.folder.name, "name": project.name, "kind": project.kind,
+            "updated": project.updated.isoformat(), "path": str(project.folder)}
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def reply(self, status, payload=None):
+        body = b"" if payload is None else json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        if payload is not None:
+            self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if body:
+            self.wfile.write(body)
+
+    def authorized(self):
+        if self.path != "/mcp":
+            self.reply(404)
+            return False
+        port = self.server.server_port
+        if self.headers.get("Host") not in (f"127.0.0.1:{port}", f"localhost:{port}") or "Origin" in self.headers:
+            self.reply(403)
+            return False
+        auth = self.headers.get("Authorization", "").encode("utf-8")
+        if not hmac.compare_digest(auth, ("Bearer " + self.server.access_token).encode("ascii")):
+            self.reply(401)
+            return False
+        version = self.headers.get("MCP-Protocol-Version")
+        if version and version not in (VERSION, "2025-03-26"):
+            self.reply(400)
+            return False
+        return True
+
+    def do_GET(self):
+        if self.authorized():
+            self.reply(405)
+
+    def do_POST(self):
+        if not self.authorized():
+            return
+        self.connection.settimeout(5)
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 < length <= 2 * 1024 * 1024:
+                raise ValueError
+            message = json.loads(self.rfile.read(length))
+        except (OSError, ValueError):
+            self.reply(400)
+            return
+        if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
+            self.reply(400)
+            return
+        identifier = message.get("id")
+        method = message.get("method")
+        if "id" not in message:
+            self.reply(202)
+            return
+        params = message.get("params", {})
+        response = {"jsonrpc": "2.0", "id": identifier}
+        if not isinstance(params, dict):
+            response["error"] = {"code": -32602, "message": "Invalid params"}
+        elif method == "initialize":
+            requested = params.get("protocolVersion")
+            response["result"] = {"protocolVersion": requested if requested == "2025-03-26" else VERSION,
+                                  "capabilities": {"tools": {}},
+                                  "serverInfo": {"name": "ha-developer-menu", "version": "1.0"}}
+        elif method == "ping":
+            response["result"] = {}
+        elif method == "tools/list":
+            response["result"] = {"tools": TOOLS}
+        elif method == "tools/call":
+            try:
+                value = self.call_tool(params.get("name"), params.get("arguments", {}))
+                response["result"] = {"content": [{"type": "text", "text": json.dumps(value, ensure_ascii=False)}]}
+            except ValueError as error:
+                response["result"] = {"isError": True, "content": [{"type": "text", "text": str(error)}]}
+        else:
+            response["error"] = {"code": -32601, "message": "Method not found"}
+        self.reply(200, response)
+
+    def call_tool(self, name, args):
+        if not isinstance(name, str):
+            raise ValueError("工具名称应为字符串")
+        if not isinstance(args, dict):
+            raise ValueError("工具参数应为对象")
+        if name in PORTAL_SCHEMAS:
+            return call_portal_tool(name, args)
+        if name == "execute_local_python":
+            path = args.get("path")
+            if path is not None and (not isinstance(path, str) or not Path(path).is_absolute()):
+                raise ValueError("MCP 文件路径必须是本机绝对路径")
+            try:
+                return execute_local_python(args.get("code"), path, args.get("timeout", 20))
+            except OSError as error:
+                raise ValueError(str(error)) from error
+        if name == "launch_game_test":
+            try:
+                return self.server.launch_test(args.get("id"), args.get("addon_ids", []),
+                                               args.get("player", "Developer"), args.get("debug", True),
+                                               args.get("world_options"))
+            except (OSError, KeyError, TypeError) as error:
+                raise ValueError(str(error)) from error
+        if name == "list_game_tests":
+            return self.server.list_tests()
+        if name == "get_current_game_test":
+            return next((session for session in reversed(self.server.list_tests()) if session["running"]), None)
+        if name in PERFORMANCE_ACTIONS:
+            try:
+                return self.server.performance_action(name, args)
+            except (OSError, TypeError) as error:
+                raise ValueError(str(error)) from error
+        if name in GAME_TEST_ACTIONS:
+            try:
+                return self.server.game_test_action(name, args)
+            except (OSError, TypeError) as error:
+                raise ValueError(str(error)) from error
+        projects = self.server.projects()
+        if name == "list_projects":
+            query = args.get("query", "")
+            if not isinstance(query, str):
+                raise ValueError("query 应为字符串")
+            query = query.casefold()
+            return [project_info(p) for p in projects
+                    if query in p.name.casefold() or query in p.folder.name.casefold()]
+        if name in ("get_project", "preview_export") or name in PROJECT_FILE_NAMES:
+            matches = [p for p in projects if p.folder.name == args.get("id")]
+            if len(matches) != 1:
+                raise ValueError("未找到唯一匹配的项目 ID")
+            if name in PROJECT_FILE_NAMES:
+                try:
+                    if name == "list_project_file_categories":
+                        return list_project_file_categories(matches[0])
+                    if name == "list_project_files":
+                        return list_project_files(matches[0], args.get("kind"))
+                    if name == "read_project_file":
+                        limit = args.get("limit", 32768)
+                        if type(limit) is not int or not 1 <= limit <= 262144:
+                            raise ValueError("limit 必须是 1 到 262144 的整数")
+                        return project_text(matches[0], args.get("path"), args.get("offset", 0), limit, args.get("position"))
+                    return write_project_text(matches[0], args.get("path"), args.get("text"),
+                                              args.get("revision"), args.get("find"), args.get("position"))
+                except (OSError, TypeError, OverflowError, RecursionError, EOFError, SyntaxError) as error:
+                    raise ValueError(str(error)) from error
+            if name == "preview_export":
+                packs_only = args.get("packs_only", False)
+                if not isinstance(packs_only, bool):
+                    raise ValueError("packs_only 应为布尔值")
+                try:
+                    return self.server.preview_export(matches[0], packs_only)
+                except (OSError, KeyError, TypeError) as error:
+                    raise ValueError(str(error)) from error
+            return project_info(matches[0])
+        raise ValueError("未知工具")
+
+
+class LocalMcp:
+    def __init__(self, projects, preview_export, launch_test, list_tests, game_test_action, port=PORT, access_token=None,
+                 *, performance_action):
+        self.server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+        self.server.access_token = access_token or secrets.token_urlsafe(24)
+        self.server.projects = projects
+        self.server.preview_export = preview_export
+        self.server.launch_test = launch_test
+        self.server.list_tests = list_tests
+        self.server.game_test_action = game_test_action
+        self.server.performance_action = performance_action
+        self.url = f"http://127.0.0.1:{self.server.server_port}/mcp"
+        self.token = self.server.access_token
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True).start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()

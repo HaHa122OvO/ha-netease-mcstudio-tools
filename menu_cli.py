@@ -1,0 +1,136 @@
+"哈哈开发菜单命令行入口"
+import argparse
+import json
+from pathlib import Path
+import sys
+
+from game_testing.log import game_session_info
+from game_testing.cli import add_game_commands, run_game_command
+from game_testing.launcher import PYCHARM_PORT, find_project, launch_project_test
+from work_library.library import export_project, locate_download, resolve_download, scan_projects
+from desktop_tools.python_test import execute_local_python
+from desktop_tools.project_files import list_project_file_categories, list_project_files, project_text, write_project_text
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--download", type=Path, help="指定下载根目录、work 目录或账号目录")
+    parser.add_argument("--account", help="指定作品账号，可用 accounts 查询")
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("accounts", help="列出发现的本地作品账号")
+    listing = commands.add_parser("list", help="列出本地作品")
+    listing.add_argument("--query", default="")
+    exporting = commands.add_parser("export", help="按 ID 导出本地作品")
+    exporting.add_argument("project")
+    exporting.add_argument("output", type=Path)
+    export_scope = exporting.add_mutually_exclusive_group()
+    export_scope.add_argument("--editor", action="store_true", help="导出编辑信息")
+    export_scope.add_argument("--packs-only", action="store_true", help="附加包 ZIP 仅包含行为包和资源包")
+    exporting.add_argument("--strip-python", action="store_true", help="移除文档字符串与注释，可能影响依赖文档字符串的功能")
+    exporting.add_argument("--strip-pyc", action="store_true", help="ZIP 中省略 .pyc 文件")
+    launch = commands.add_parser("launch", help="按作品 ID 启动本地游戏测试")
+    launch.add_argument("project")
+    launch.add_argument("--addon", action="append", default=[], help="地图或附加包测试额外加载的附加包 ID，可重复使用")
+    launch.add_argument("--player", default="Developer", help="本地测试昵称")
+    launch.add_argument("--game-exe", type=Path, help="手动指定 Minecraft.Windows.exe")
+    launch.add_argument("--game-data", type=Path, help="手动指定 MinecraftPE_Netease 数据目录")
+    launch.add_argument("--no-debug", action="store_true", help="关闭本地调试与 Python 日志标记")
+    launch.add_argument("--pycharm-port", type=int, nargs="?", const=PYCHARM_PORT, default=PYCHARM_PORT,
+                        help="设置本地调试的 PyCharm 端口，默认 5678")
+    launch.add_argument("--world-options", type=Path, help="从 JSON 文件读取本地测试世界设置")
+    python = commands.add_parser("python", help="使用内置 Python 执行本地脚本")
+    inputs = python.add_mutually_exclusive_group(required=True)
+    inputs.add_argument("script", type=Path, nargs="?", help="本地 .py 文件")
+    inputs.add_argument("-c", "--code", help="执行一段 Python 代码")
+    python.add_argument("--timeout", type=int, default=20, help="超时时间（秒），默认 20，最大 120")
+    python.add_argument("--json", action="store_true", help="以 JSON 输出执行结果")
+    files = commands.add_parser("files", help="查看和编辑作品的游戏文件")
+    file_actions = files.add_subparsers(dest="file_action", required=True)
+    list_files = file_actions.add_parser("list", help="列出可编辑文件")
+    list_files.add_argument("project")
+    list_files.add_argument("--kind", help="文件分类，可用 files categories 查询")
+    categories = file_actions.add_parser("categories", help="查看作品文件分类与数量")
+    categories.add_argument("project")
+    read_file = file_actions.add_parser("read", help="读取游戏文件或格式化 SNBT")
+    read_file.add_argument("project")
+    read_file.add_argument("path")
+    read_file.add_argument("--position", type=int, nargs=3, metavar=("X", "Y", "Z"))
+    read_file.add_argument("--json", action="store_true", help="包含文件 SHA-256 版本")
+    write_file = file_actions.add_parser("write", help="校验文本并写回作品")
+    write_file.add_argument("project")
+    write_file.add_argument("path")
+    write_file.add_argument("source", type=Path, help="UTF-8 文本文件")
+    write_file.add_argument("--revision")
+    write_file.add_argument("--position", type=int, nargs=3, metavar=("X", "Y", "Z"))
+    add_game_commands(commands)
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "python":
+            result = execute_local_python(args.code, args.script, args.timeout)
+            if args.json:
+                print(json.dumps(result, ensure_ascii=False, indent=2))
+            else:
+                sys.stdout.write(result["output"])
+                if result["timed_out"]:
+                    print(f"内置 Python 执行超时（{args.timeout} 秒）", file=sys.stderr)
+            return 124 if result["timed_out"] else result["exit_code"]
+        if args.command == "game":
+            result = run_game_command(args)
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            if isinstance(result, dict) and (result.get("success") is False or
+                                             result.get("status") in ("failed", "cancelled")):
+                return 1
+            return
+        location = resolve_download(args.download) if args.download else locate_download()
+        if not location:
+            raise ValueError("找不到 MCStudioDownload，请使用 --download 指定")
+        if args.command == "accounts":
+            print(json.dumps([{"account": cpp.parent.name, "path": str(cpp)} for cpp in location.accounts],
+                             ensure_ascii=False, indent=2))
+            return
+        if args.account:
+            location = location.select(args.account)
+        projects = scan_projects(location.cpp)
+        if args.command == "list":
+            query = args.query.casefold()
+            for project in projects:
+                if query in project.name.casefold() or query in project.folder.name.casefold():
+                    print(f"{project.folder.name}\t{project.kind}\t{project.name}")
+            return
+        if args.command == "launch":
+            options = json.loads(args.world_options.read_text(encoding="utf-8-sig")) if args.world_options else None
+            launched = launch_project_test(projects, args.project, location.download, args.addon, args.player,
+                                           args.game_exe, args.game_data, debug=not args.no_debug,
+                                           pycharm_port=args.pycharm_port, world_options=options)
+            print(json.dumps(game_session_info(launched), ensure_ascii=False))
+            return
+        project = find_project(projects, args.project)
+        if args.command == "files":
+            if args.file_action == "list":
+                result = list_project_files(project, args.kind)
+            elif args.file_action == "categories":
+                result = list_project_file_categories(project)
+            elif args.file_action == "read":
+                result = project_text(project, args.path, position=args.position)
+                if not args.json:
+                    sys.stdout.write(result["text"])
+                    return
+            else:
+                result = write_project_text(project, args.path, args.source.read_text(encoding="utf-8-sig"),
+                                            args.revision, position=args.position)
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return
+        if args.command == "export":
+            skipped = export_project(project, args.output, args.editor, args.strip_python,
+                                     packs_only=args.packs_only, clean_pyc=args.strip_pyc)
+            for file, reason in skipped:
+                print(f"原样保留 {file} · {reason}", file=sys.stderr)
+    except Exception as error:
+        parser.exit(1, f"{error}\n")
+
+
+if __name__ == "__main__":
+    if sys.stdout is not None:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    sys.exit(main())

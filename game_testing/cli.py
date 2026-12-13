@@ -1,0 +1,179 @@
+"同一 EXE 的本地测试命令，复用菜单运行中的 MCP 会话"
+from http.client import HTTPConnection
+import json
+from pathlib import Path
+from time import monotonic, sleep
+
+from desktop_tools.local_mcp import PORT
+from performance.commands import CAPTURES, PERFORMANCE_ACTIONS, PERFORMANCE_RESULT, PERFORMANCE_STOP, PERFORMANCE_TARGETS
+from work_library.library import STATE
+
+
+def add_game_commands(commands):
+    game = commands.add_parser("game", help="通过已打开的菜单启动和调试游戏测试")
+    actions = game.add_subparsers(dest="game_command", required=True)
+    launch = actions.add_parser("launch", help="启动由菜单管理的游戏测试")
+    launch.add_argument("project", metavar="PROJECT_ID")
+    launch.add_argument("--addon", action="append", default=[], metavar="PROJECT_ID",
+                        help="地图或附加包测试额外加载的附加包 ID，可重复使用")
+    launch.add_argument("--player", default="Developer")
+    launch.add_argument("--no-debug", action="store_true")
+    launch.add_argument("--world-options", type=Path)
+    actions.add_parser("list", help="列出菜单管理的游戏测试")
+    actions.add_parser("current", help="显示当前正在运行的最近测试")
+    definitions = (
+        ("log", "read_game_test_log", "读取游戏或调试日志", False),
+        ("hot-reload", "hot_reload_game_python", "同步 Python 改动并热更双端脚本", False),
+        ("reload", "reload_game_world", "同步行为包和资源包后重载测试世界", False),
+        ("reload-materials", "reload_materials", "同步资源包并重载客户端材质", False),
+        ("reload-shaders", "reload_shaders", "同步资源包并重载客户端 Shader", False),
+        ("exec", "execute_game_python", "执行 Python 2.7 代码", True),
+        ("exec-file", "execute_game_python_file", "执行本地 .py 文件", True),
+        ("listen", "listen_event", "注册事件监听", True),
+        ("unlisten", "unlisten_event", "取消单个或本端所有事件监听", True),
+        ("listeners", "list_event_listeners", "列出已注册事件监听", True),
+        ("event-log", "get_event_log", "读取捕获的事件记录", True),
+        ("result", "get_game_test_result", "查询某次调试请求的结果", False),
+    )
+    for command, tool, help_text, has_side in definitions:
+        parser = actions.add_parser(command, help=help_text)
+        parser.set_defaults(game_tool=tool)
+        parser.add_argument("--session", dest="session_id", help="指定会话 ID，默认最近运行中的会话")
+        if has_side:
+            parser.add_argument("--side", choices=("client", "server"), default="client")
+        if command in ("listen", "unlisten", "event-log"):
+            parser.add_argument("event_name", **({"nargs": "?"} if command != "listen" else {}))
+            parser.add_argument("--namespace", default="Minecraft")
+            parser.add_argument("--system", dest="system_name", default="Engine")
+        if command == "listen":
+            parser.add_argument("--callback-code", default="")
+        elif command == "event-log":
+            parser.add_argument("--after", type=int, default=0)
+            parser.add_argument("--limit", type=int, default=16)
+        elif command == "log":
+            parser.add_argument("--source", choices=("game", "debug"), default="game")
+            parser.add_argument("--limit", type=int, default=100)
+            filters = parser.add_mutually_exclusive_group()
+            filters.add_argument("--python-only", action="store_true")
+            filters.add_argument("--python-json-only", action="store_true")
+        elif command == "exec":
+            parser.add_argument("code")
+        elif command == "exec-file":
+            parser.add_argument("path", type=Path)
+        elif command == "result":
+            parser.add_argument("request_id")
+
+    targets = actions.add_parser("perf-targets", help="列出性能采样可用的测试会话和本机游戏")
+    targets.set_defaults(game_tool=PERFORMANCE_TARGETS)
+    for command, tool, help_text in (
+        ("perf-functions", "capture_game_functions", "采样 Tracy 函数耗时"),
+        ("perf-fps", "sample_game_fps", "采样游戏 FPS"),
+    ):
+        parser = actions.add_parser(command, help=help_text)
+        parser.set_defaults(game_tool=tool)
+        target = parser.add_mutually_exclusive_group()
+        target.add_argument("--session", dest="session_id")
+        target.add_argument("--pid", type=int)
+        parser.add_argument("--seconds", type=int, default=5, help="采样时长，1–60 秒")
+        if command == "perf-functions":
+            add_performance_result_options(parser)
+    result = actions.add_parser("perf-result", help="查看性能采样结果或和基准采样对比")
+    result.set_defaults(game_tool=PERFORMANCE_RESULT)
+    result.add_argument("request_id")
+    add_performance_result_options(result)
+    stop = actions.add_parser("perf-stop", help="停止性能采样")
+    stop.set_defaults(game_tool=PERFORMANCE_STOP)
+    stop.add_argument("request_id")
+
+
+def add_performance_result_options(parser):
+    parser.add_argument("--limit", type=int, default=30, help="最多输出的函数行数，1–500")
+    parser.add_argument("--query", default="", help="按函数名称或源码路径筛选")
+    parser.add_argument("--baseline", dest="baseline_id", help="基准函数采样的请求 ID")
+
+
+def call_menu_tool(token, name, arguments):
+    connection = HTTPConnection("127.0.0.1", PORT, timeout=120 if name == "launch_game_test" else 8)
+    payload = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                          "params": {"name": name, "arguments": arguments}}).encode("utf-8")
+    try:
+        connection.request("POST", "/mcp", payload, {"Content-Type": "application/json",
+                                                    "Authorization": "Bearer " + token})
+        response = connection.getresponse()
+        if response.status != 200:
+            raise ValueError(f"菜单 MCP 返回 HTTP {response.status}，请确认菜单已打开并已启用 MCP")
+        reply = json.loads(response.read())
+    except OSError as error:
+        raise ValueError("无法连接菜单 MCP，请打开菜单并启用本机 MCP") from error
+    finally:
+        connection.close()
+    if "error" in reply:
+        raise ValueError(reply["error"]["message"])
+    result = reply["result"]
+    text = result["content"][0]["text"]
+    if result.get("isError"):
+        raise ValueError(text)
+    return json.loads(text)
+
+
+def run_game_command(args):
+    try:
+        settings = json.loads(STATE.with_name("mcp.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise ValueError("请先打开菜单并启用本机 MCP") from error
+    token = settings.get("token") if isinstance(settings, dict) else None
+    if not isinstance(token, str) or not token or not settings.get("enabled", True):
+        raise ValueError("请先打开菜单并启用本机 MCP")
+    if args.game_command == "launch":
+        options = json.loads(args.world_options.read_text(encoding="utf-8-sig")) if args.world_options else None
+        return call_menu_tool(token, "launch_game_test", {"id": args.project, "addon_ids": args.addon,
+                                                         "player": args.player, "debug": not args.no_debug,
+                                                         "world_options": options})
+    if args.game_command in ("list", "current"):
+        name = "list_game_tests" if args.game_command == "list" else "get_current_game_test"
+        return call_menu_tool(token, name, {})
+    arguments = {key: value for key, value in vars(args).items()
+                 if key not in ("download", "command", "game_command", "game_tool") and value is not None}
+    if args.game_tool in PERFORMANCE_ACTIONS:
+        return run_performance_command(token, args.game_tool, arguments)
+    if "session_id" not in arguments:
+        current = call_menu_tool(token, "get_current_game_test", {})
+        if current is None:
+            raise ValueError("没有正在运行的测试，请启动测试或指定 --session")
+        arguments["session_id"] = current["session_id"]
+    if args.game_command == "exec-file":
+        arguments["path"] = str(args.path.absolute())
+    reply = call_menu_tool(token, args.game_tool, arguments)
+    if args.game_command == "result":
+        return reply
+    deadline = monotonic() + 3
+    while isinstance(reply, dict) and reply.get("status") == "submitted" and monotonic() < deadline:
+        sleep(0.15)
+        outcome = call_menu_tool(token, "get_game_test_result",
+                                 {"session_id": arguments["session_id"], "request_id": reply["request_id"]})
+        reply.update(outcome)
+    return reply
+
+
+def run_performance_command(token, tool, arguments):
+    if tool not in CAPTURES:
+        return call_menu_tool(token, tool, arguments)
+    result_options = {key: arguments.pop(key) for key in ("limit", "query", "baseline_id") if key in arguments}
+    limit = result_options.get("limit", 30)
+    if not 1 <= limit <= 500:
+        raise ValueError("--limit 应为 1–500 的整数")
+    reply = call_menu_tool(token, tool, arguments)
+    request = {"request_id": reply["request_id"]}
+    deadline = monotonic() + 270
+    try:
+        while reply["status"] == "running" and monotonic() < deadline:
+            sleep(0.35)
+            reply = call_menu_tool(token, PERFORMANCE_RESULT, request)
+    except KeyboardInterrupt:
+        call_menu_tool(token, PERFORMANCE_STOP, request)
+        raise ValueError("已请求停止性能采样") from None
+    if reply["status"] == "running":
+        raise ValueError(f"等待采样超时，可用 game perf-result {request['request_id']} 查询")
+    if reply["status"] == "completed" and result_options:
+        return call_menu_tool(token, PERFORMANCE_RESULT, {**request, **result_options})
+    return reply

@@ -1,0 +1,1156 @@
+"作品库内的 JSON UI 可视化工作区。"
+from functools import partial
+import json
+import os
+from queue import Empty, Queue
+import re
+from threading import Thread
+from time import monotonic
+import tkinter as tk
+from tkinter import ttk
+
+from PIL import Image, ImageGrab, ImageOps, ImageTk
+
+from bedrock_ui.dialogs import ask_text, colorchooser, messagebox
+from bedrock_ui.theme import BG, CARD, FIELD, FONT, INK, MUTED
+from bedrock_ui.widgets import button, checkbox, dropdown, text_input
+from mod_editor.documents import Configuration, Document, linked, parse_jsonc
+from mod_editor.editor import EditorDialog, source_area
+
+from .layout import ANCHORS, PREVIEW_BINDINGS, PREVIEW_VARIABLES, effective, layout, vector, visual_value
+from .items import item_properties
+from .model import CONTROLS, UiProject, control_data, obj_at
+from .preview import NEAREST, Preview, image_region, load_image, rgb, texture_metadata
+
+CONTROL_FAMILIES = {
+    "面板": {"screen", "panel", "input_panel"},
+    "容器": {"stack_panel", "scroll_view", "grid", "factory", "scrollbar_box", "scroll_track", "collection_panel"},
+}
+CONTROL_GROUPS = ("面板", "控件", "容器")
+
+
+def control_group(kind):
+    return next((label for label, types in CONTROL_FAMILIES.items() if kind in types), "控件")
+
+
+TEXTURE_LABELS = {
+    "texture": "贴图",
+    "$default_texture": "普通贴图",
+    "$hover_texture": "悬浮贴图",
+    "$pressed_texture": "按下贴图",
+    "$locked_texture": "禁用贴图",
+    "$disabled_texture": "禁用贴图",
+    "$checked_texture": "选中贴图",
+    "$unchecked_texture": "未选中贴图",
+}
+PREVIEW_STATES = {"常态": "default", "悬停": "hover", "按下": "pressed", "禁用": "locked"}
+FREE_RATIO = "全屏（自由比例）"
+CUSTOM_RATIO = "自定义"
+DEFAULT_RATIO = "16:9（常用）"
+BASE_HEIGHT = 258
+ASPECT_RATIOS = {
+    DEFAULT_RATIO: (16, 9),
+    "16:10（笔记本、平板）": (16, 10),
+    "3:2（部分笔记本）": (3, 2),
+    "18:9（全面屏手机）": (18, 9),
+    "21:9（超宽屏）": (21, 9),
+    "4:3（平板、老式显示器）": (4, 3),
+    "9:16（手机竖屏）": (9, 16),
+}
+ANCHOR_LABELS = tuple(zip(ANCHORS, ("左上", "上中", "右上", "左中", "居中", "右中", "左下", "下中", "右下")))
+CONTROL_NAME = re.compile(r"[a-zA-Z_][\w.-]*(?:@[a-zA-Z_][\w.-]*)?", re.ASCII)
+GROUPS = {
+    "尺寸与锚点": {
+        "type": ("类型", None), "anchor_from": ("父锚点", "center"), "anchor_to": ("子锚点", "center"),
+        "offset": ("位移 X / Y", [0, 0]), "size": ("尺寸 X / Y", ["100%", "100%"]),
+        "min_size": ("最小尺寸", ["default", "default"]), "max_size": ("最大尺寸", ["default", "default"]),
+    },
+    "布局与渲染": {
+        "visible": ("显示", True), "enabled": ("启用", True), "layer": ("层级", 0),
+        "alpha": ("透明度", 1.0), "propagate_alpha": ("透明度作用于子控件", False),
+        "clips_children": ("裁剪子控件", False), "clip_offset": ("裁剪偏移", [0, 0]),
+        "color": ("颜色", [1.0, 1.0, 1.0]),
+    },
+    "变量、绑定与动画": {
+        "variables": ("变量条件", []), "bindings": ("数据绑定", []), "anims": ("动画引用", []),
+        "button_mappings": ("按键映射", []),
+    },
+}
+TYPE_FIELDS = {
+    "image": {"texture": ("贴图", ""), "uv": ("UV 起点", [0, 0]), "uv_size": ("UV 尺寸", [0, 0]),
+              "tiled": ("平铺贴图", False), "nineslice_size": ("九宫格边距", 0)},
+    "label": {"text": ("文字", ""), "text_alignment": ("对齐", "center"), "font_scale_factor": ("字号倍率", 1.0),
+              "shadow": ("文字阴影", False), "localize": ("读取语言键", False)},
+    "stack_panel": {"orientation": ("布局方向", "vertical")},
+    "grid": {"grid_dimensions": ("列数和行数", [1, 1]), "grid_item_template": ("元素模板", "")},
+    "edit_box": {"placeholder_text": ("占位文字", ""), "max_length": ("最大长度", 64)},
+    "screen": {"always_accepts_input": ("始终接收输入", False),
+               "render_only_when_topmost": ("仅在顶层渲染", False), "is_showing_menu": ("显示为菜单", True)},
+    "custom": {"renderer": ("渲染器", "")},
+    "button": {"default_control": ("默认状态", ""), "hover_control": ("悬停状态", ""),
+               "pressed_control": ("按下状态", ""), "locked_control": ("锁定状态", "")},
+}
+
+
+def json_text(value):
+    return json.dumps(value, ensure_ascii=False, allow_nan=False, indent=4)
+
+
+def parse_source(source):
+    if len(source.encode("utf-8")) > 4 * 1024 * 1024:
+        raise ValueError("文件超过 4 MiB")
+    data, _ = parse_jsonc(source)
+    if not isinstance(data, dict):
+        raise ValueError("界面 JSON 根节点必须是对象")
+    return data
+
+
+class JsonUiEditor(tk.Frame):
+    def __init__(self, parent, project, on_close, sessions, switch=None, structure=None):
+        super().__init__(parent, bg=BG)
+        self.project, self.on_close, self.sessions = project, on_close, sessions
+        self.switch, self.structure = switch, structure
+        self.assets = self.document = self.data = self.root_node = self.selected = None
+        self.file_rows, self.node_rows = {}, {}
+        self.results = Queue()
+        self.parse_job = self.frame_job = self.animation_start = None
+        self.bindings = {}
+        self.busy = False
+        self.status = tk.StringVar(self, "正在读取作品资源…")
+        self.preset = tk.StringVar(self, DEFAULT_RATIO)
+        self.last_ratio = DEFAULT_RATIO
+        self.custom_dimensions = (459, BASE_HEIGHT)
+        self.viewport_size_text = tk.StringVar(self)
+        self.preview_state = tk.StringVar(self, next(iter(PREVIEW_STATES)))
+        self.root_var = tk.StringVar(self)
+        self.hidden = tk.BooleanVar(self)
+        self.build()
+        self.after(30, self.scan)
+        self.after(100, self.poll)
+
+    @staticmethod
+    def heading(parent, title):
+        tk.Label(parent, text=title, font=(FONT, 11, "bold"), bg=CARD, fg=INK, anchor="w", padx=7,
+                 pady=5).pack(fill="x")
+
+    @staticmethod
+    def tree_in(parent, height=4):
+        box = tk.Frame(parent, bg=CARD)
+        box.pack(fill="both", expand=True, padx=6, pady=3)
+        tree = ttk.Treeview(box, show="tree", selectmode="browse", height=height)
+        scrollbar = ttk.Scrollbar(box, command=tree.yview)
+        tree.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side="right", fill="y")
+        tree.pack(side="left", fill="both", expand=True)
+        return tree
+
+    def build(self):
+        toolbar = tk.Frame(self, bg=CARD, padx=8, pady=6)
+        toolbar.pack(fill="x")
+        button(toolbar, "‹ 作品库", self.close_editor).pack(side="left", padx=(0, 12))
+        if self.switch:
+            button(toolbar, "模组配置", self.switch, style="Category.TButton").pack(side="left", padx=2)
+            button(toolbar, "JSON UI", lambda: None, style="CategorySelected.TButton").pack(side="left", padx=2)
+        if self.structure:
+            button(toolbar, "结构预览", self.structure, style="Category.TButton").pack(side="left", padx=(2, 8))
+        tk.Label(toolbar, text=self.project.name, bg=CARD, fg=INK, font=(FONT, 10),
+                 width=1, anchor="w").pack(side="left", fill="x", expand=True)
+        for label, action in reversed((
+            ("撤销", self.undo), ("重做", self.redo), ("预览绑定", self.edit_bindings), ("播放动画", self.play),
+            ("取测试画面", self.capture), ("保存并重载游戏", self.save_reload), ("保存", self.save),
+        )):
+            button(toolbar, label, action).pack(side="right", padx=2)
+        work = tk.PanedWindow(self, bg=BG, sashwidth=7, bd=0)
+        work.pack(fill="both", expand=True, padx=6, pady=6)
+        left = tk.PanedWindow(work, orient="vertical", bg=BG, sashwidth=6, bd=0)
+        center = tk.PanedWindow(work, orient="vertical", bg=BG, sashwidth=6, bd=0)
+        right = tk.Frame(work, bg=CARD)
+        work.add(left, width=260, minsize=185, stretch="never")
+        work.add(center, width=540, minsize=270, stretch="always")
+        work.add(right, width=420, minsize=300, stretch="never")
+
+        hierarchy = tk.Frame(left, bg=CARD)
+        left.add(hierarchy, height=340, minsize=130)
+        self.heading(hierarchy, "控件结构")
+        self.root_picker = dropdown(hierarchy, textvariable=self.root_var)
+        self.root_picker.pack(fill="x", padx=6, pady=3)
+        self.root_picker.bind("<<ComboboxSelected>>", lambda _: self.rebuild())
+        self.tree = self.tree_in(hierarchy)
+        self.tree.bind("<<TreeviewSelect>>", self.choose_tree)
+        actions = tk.Frame(hierarchy, bg=CARD)
+        actions.pack(fill="x", padx=5, pady=3)
+        for label, callback in (("名称／继承", self.rename), ("复制", self.duplicate), ("删除", self.remove)):
+            button(actions, label, callback, style="Icon.TButton").pack(side="left", expand=True, fill="x", padx=1)
+
+        catalog = tk.Frame(left, bg=CARD)
+        left.add(catalog, height=230, minsize=100)
+        self.heading(catalog, "控件库")
+        tabs = ttk.Notebook(catalog)
+        tabs.pack(fill="both", expand=True)
+        self.library = {}
+        for kind, label in (("native", "原生"), ("custom", "项目控件")):
+            page = tk.Frame(tabs, bg=CARD)
+            tabs.add(page, text=label)
+            tree = self.tree_in(page)
+            self.library[kind] = tree
+            tree.bind("<Double-1>", lambda event, key=kind: self.add_control(key))
+            button(page, "添加选中控件", partial(self.add_control, kind)).pack(fill="x", padx=6, pady=2)
+        native = self.library["native"]
+        self.library_groups(native)
+        for key, label in CONTROLS.items():
+            native.insert("category:" + control_group(key), "end", iid=key, text=label)
+
+        view = tk.Frame(center, bg=CARD)
+        center.add(view, height=400, minsize=150, stretch="always")
+        tools = tk.Frame(view, bg=CARD)
+        tools.pack(fill="x", padx=5, pady=4)
+        device = dropdown(tools, textvariable=self.preset, values=(FREE_RATIO, CUSTOM_RATIO, *ASPECT_RATIOS), width=18)
+        device.pack(side="left")
+        device.bind("<<ComboboxSelected>>", self.choose_ratio)
+        states = dropdown(tools, textvariable=self.preview_state, values=tuple(PREVIEW_STATES), width=7)
+        states.pack(side="left", padx=4)
+        states.bind("<<ComboboxSelected>>", lambda _: self.draw_preview())
+        checkbox(tools, "显示隐藏控件", self.hidden, command=self.draw_preview).pack(side="left", padx=3)
+        button(tools, "重置视图", self.reset_view).pack(side="right")
+        self.preview = Preview(view, self.choose_canvas, self.move_control)
+        self.preview.pack(fill="both", expand=True)
+        self.preview.bind("<Configure>", self.resize_free_preview, add="+")
+        tk.Label(view, textvariable=self.viewport_size_text, bg=CARD, fg=MUTED, font=(FONT, 9),
+                 anchor="e", padx=6).pack(fill="x")
+
+        notebook = ttk.Notebook(center)
+        center.add(notebook, height=320, minsize=155, stretch="never")
+        files = tk.Frame(notebook, bg=CARD)
+        notebook.add(files, text="界面文件")
+        file_tools = tk.Frame(files, bg=CARD)
+        file_tools.pack(fill="x", padx=5, pady=3)
+        self.file_filter = tk.StringVar(self)
+        text_input(file_tools, search=True, textvariable=self.file_filter).pack(side="left", fill="x", expand=True)
+        self.file_filter.trace_add("write", lambda *_: self.draw_files())
+        for label, action in (("新建", self.new_file), ("注册界面", self.register_file), ("扫描", self.scan)):
+            button(file_tools, label, action).pack(side="left", padx=2)
+        self.file_tree = self.tree_in(files, height=8)
+        self.file_tree.bind("<Double-1>", self.choose_file)
+        self.file_tree.bind("<Return>", self.choose_file)
+        source, self.code = source_area(notebook, 11)
+        notebook.add(source, text="JSON 源码")
+        self.code.bind("<<Modified>>", self.source_changed)
+        self.code.bind("<Control-s>", lambda _: (self.save(), "break")[1])
+
+        self.heading(right, "属性检查器")
+        self.description = tk.Label(right, bg=CARD, fg=MUTED, font=(FONT, 10), anchor="w", padx=6)
+        self.description.pack(fill="x")
+        self.property_filter = tk.StringVar(self)
+        text_input(right, search=True, textvariable=self.property_filter).pack(fill="x", padx=7, pady=4)
+        self.property_filter.trace_add("write", lambda *_: self.draw_properties())
+        self.inspector = tk.Canvas(right, bg=CARD, highlightthickness=0)
+        scrollbar = ttk.Scrollbar(right, command=self.inspector.yview)
+        self.inspector.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side="right", fill="y")
+        self.inspector.pack(side="left", fill="both", expand=True)
+        self.fields = tk.Frame(self.inspector, bg=CARD)
+        self.fields.columnconfigure(1, weight=1)
+        panel = self.inspector.create_window(0, 0, window=self.fields, anchor="nw")
+        self.fields.bind("<Configure>", lambda _: self.inspector.configure(scrollregion=self.inspector.bbox("all")))
+        self.inspector.bind("<Configure>", lambda event: self.inspector.itemconfigure(panel, width=event.width))
+        self.inspector.bind("<MouseWheel>", self.scroll_properties)
+        self.fields.bind("<MouseWheel>", self.scroll_properties)
+        tk.Label(self, textvariable=self.status, bg=BG, fg=MUTED, font=(FONT, 10), anchor="w", padx=9).pack(fill="x")
+        self.bind("<Destroy>", self.cleanup, add="+")
+
+    @staticmethod
+    def library_groups(tree):
+        for label in CONTROL_GROUPS:
+            tree.insert("", "end", iid="category:" + label, text=label, open=True)
+
+    def inherited_kind(self, namespace, key, body):
+        seen = set()
+        while id(body) not in seen:
+            seen.add(id(body))
+            kind = body.get("type")
+            if isinstance(kind, str) and kind:
+                return kind
+            if "@" not in key or not (parent := self.assets.lookup(key.split("@", 1)[1], namespace)):
+                return "image" if "texture" in body else ("label" if "text" in body else "panel")
+            namespace, key, body = parent
+        return "panel"
+
+    def cleanup(self, event):
+        if event.widget is self:
+            for job in (self.parse_job, self.frame_job):
+                if job is not None:
+                    self.after_cancel(job)
+
+    def background(self, status, action, task):
+        if self.busy:
+            return
+        self.busy = True
+        self.status.set(status)
+
+        def run():
+            try:
+                self.results.put((action, task()))
+            except (OSError, ValueError, RuntimeError, TypeError) as error:
+                self.results.put(("status", str(error)))
+
+        Thread(target=run, daemon=True).start()
+
+    def scan(self):
+        if self.can_discard():
+            self.background("正在索引界面文件和资源包…", "scan", partial(UiProject, self.project.folder))
+
+    def poll(self):
+        try:
+            action, result = self.results.get_nowait()
+        except Empty:
+            pass
+        else:
+            self.busy = False
+            if action == "scan":
+                previous = self.document.record.path if self.document else None
+                self.assets = result
+                self.draw_files()
+                candidates = result.records
+                path = previous if previous in candidates else next(
+                    (path for path in candidates if candidates[path].kind == "界面"), next(iter(candidates), None))
+                if path is not None:
+                    self.open_file(path, discard=True)
+                else:
+                    self.status.set("没有界面文件。可在「界面文件」新建。")
+            elif action == "capture":
+                self.preview.background_image = result
+                self.preview.paint()
+                self.status.set("已获取测试画面")
+            else:
+                self.status.set(result)
+        self.after(100, self.poll)
+
+    def draw_files(self):
+        if self.assets is None:
+            return
+        self.file_tree.delete(*self.file_tree.get_children())
+        self.file_rows.clear()
+        sections = {}
+        term = self.file_filter.get().strip().lower()
+        for path, record in self.assets.records.items():
+            if term and term not in f"{record.pack.name}/{record.relative}".lower():
+                continue
+            if record.pack not in sections:
+                sections[record.pack] = self.file_tree.insert("", "end", text=record.pack.name, open=True)
+            suffix = "  ·  未注册" if record.kind == "界面" and path not in self.assets.registered else ""
+            row = self.file_tree.insert(sections[record.pack], "end", text=record.relative + suffix)
+            self.file_rows[row] = path
+            if self.document and self.document.record.path == path:
+                self.file_tree.selection_set(row)
+
+    def choose_file(self, _event):
+        if path := self.file_rows.get(self.file_tree.focus()):
+            self.open_file(path)
+
+    def open_file(self, path, discard=False):
+        if not discard and (self.document and self.document.record.path == path or not self.can_discard()):
+            return
+        try:
+            self.document = Document(self.assets.records[path])
+        except (OSError, ValueError) as error:
+            self.status.set(str(error))
+            return
+        self.load_document()
+
+    def load_document(self):
+        self.root_var.set("")
+        self.data = self.selected = self.root_node = None
+        self.code.delete("1.0", "end")
+        self.code.insert("1.0", self.document.source)
+        self.code.edit_reset()
+        self.code.edit_modified(False)
+        self.code.highlight_source()
+        self.draw_files()
+        self.refresh()
+
+    def editor_source(self):
+        return self.code.get("1.0", "end-1c")
+
+    def dirty(self):
+        return self.document is not None and (self.document.original is None or
+                self.editor_source() != self.document.original.decode(self.document.encoding))
+
+    def can_discard(self):
+        return not self.dirty() or messagebox.askyesno("放弃界面修改", "当前界面有未保存的修改，确定放弃？", parent=self)
+
+    def close_editor(self):
+        if not self.can_discard():
+            return False
+        return self.on_close() is not False
+
+    def source_changed(self, _event):
+        if not self.code.edit_modified():
+            return
+        self.code._modified(_event)
+        if self.document is not None:
+            if self.parse_job is not None:
+                self.after_cancel(self.parse_job)
+            self.parse_job = self.after(220, self.refresh)
+
+    def refresh(self, selected_path=None):
+        if self.parse_job is not None:
+            self.after_cancel(self.parse_job)
+            self.parse_job = None
+        try:
+            raw = self.editor_source()
+            data = parse_source(raw)
+        except (ValueError, RecursionError) as error:
+            if self.data is None:
+                self.root_picker.configure(values=())
+                self.rebuild()
+            self.status.set(f"JSON 错误 · {error}")
+            return False
+        self.data = data
+        self.document.source = raw
+        path = self.document.record.path
+        self.assets.use_data(path, data)
+        roots = list(self.assets.definitions(data)) if self.document.record.kind == "界面" else []
+        self.root_picker.configure(values=roots)
+        if selected_path and selected_path[0] in roots:
+            self.root_var.set(selected_path[0])
+        if self.root_var.get() not in roots:
+            self.root_var.set(next((key for key in roots if key.split("@", 1)[0] == "main_panel"), roots[0] if roots else ""))
+        self.rebuild(selected_path)
+        warnings = f" · {self.assets.warnings[0]}" if self.assets.warnings else ""
+        self.status.set(f"{self.document.record.relative} · {'未保存' if self.dirty() else '已载入'}{warnings}")
+        return True
+
+
+    def rebuild(self, selected_path=None):
+        opened = {node.path for row, node in self.node_rows.items() if node.path and self.tree.item(row, "open")}
+        if selected_path is None and self.selected:
+            selected_path = self.selected.path
+        self.tree.delete(*self.tree.get_children())
+        self.node_rows.clear()
+        self.selected = None
+        key = self.root_var.get()
+        self.root_node = self.assets.resolve(self.document.record.path, key) if key and self.data is not None else None
+        if self.root_node:
+            def insert(parent, node):
+                label = f"{node.name}  ·  {CONTROLS.get(node.kind, node.kind)}"
+                row = self.tree.insert(parent, "end", text=label, open=not parent or node.path in opened)
+                self.node_rows[row] = node
+                if node.path is not None and node.path == selected_path:
+                    self.selected = node
+                    self.tree.selection_set(row)
+                    self.tree.see(row)
+                for child in node.children:
+                    insert(row, child)
+
+            insert("", self.root_node)
+            if self.selected is None:
+                self.selected = self.root_node
+                self.tree.selection_set(self.tree.get_children()[0])
+        library = self.library["custom"]
+        library.delete(*library.get_children())
+        self.library_groups(library)
+        namespaces = {self.assets.namespace(path, body) for path, body in self.assets.files.items()
+                      if path in self.assets.records}
+        for name, (namespace, key, body) in sorted(self.assets.registry.items()):
+            if namespace in namespaces and "anim_type" not in body and not name.startswith(namespace + ".$"):
+                group = control_group(self.inherited_kind(namespace, key, body))
+                library.insert("category:" + group, "end", iid=name, text=name)
+        self.draw_properties()
+        self.draw_preview()
+
+    def choose_tree(self, _event):
+        rows = self.tree.selection()
+        node = self.node_rows.get(rows[0]) if rows else None
+        if node is not None and node is not self.selected:
+            self.selected = node
+            self.inspector.yview_moveto(0)
+            self.draw_properties()
+            self.draw_preview()
+
+    def choose_canvas(self, node):
+        for row, candidate in self.node_rows.items():
+            if candidate is node:
+                self.tree.selection_set(row)
+                self.tree.see(row)
+                self.choose_tree(None)
+                break
+
+    def choose_ratio(self, _event=None):
+        ratio = self.preset.get()
+        if ratio == CUSTOM_RATIO:
+            w, h = self.custom_dimensions
+            result = ask_text("自定义预览尺寸", "输入逻辑宽高，例如 640 × 360",
+                              parent=self, initialvalue=f"{w} × {h}")
+            if result is None:
+                self.preset.set(self.last_ratio)
+                return
+            match = re.fullmatch(r"\s*(\d{1,4})\s*[xX×,，]\s*(\d{1,4})\s*", result)
+            if match is None or not all(0 < int(side) <= 4000 for side in match.groups()):
+                self.preset.set(self.last_ratio)
+                messagebox.showerror("尺寸无效", "请输入 1 到 4000 之间的整数宽高，例如 640 × 360。", parent=self)
+                return
+            self.custom_dimensions = tuple(map(int, match.groups()))
+        self.last_ratio = ratio
+        self.preview.zoom, self.preview.pan = 1, (0, 0)
+        self.draw_preview()
+
+    def preview_dimensions(self):
+        ratio = self.preset.get()
+        if ratio == CUSTOM_RATIO:
+            return self.custom_dimensions
+        if ratio == FREE_RATIO:
+            available_w = max(1, self.preview.winfo_width() - 28)
+            available_h = max(1, self.preview.winfo_height() - 28)
+            if min(available_w, available_h) > 1:
+                return min(4000, max(1, round(BASE_HEIGHT * available_w / available_h))), BASE_HEIGHT
+        w, h = ASPECT_RATIOS.get(ratio, ASPECT_RATIOS[DEFAULT_RATIO])
+        units = max(1, round(BASE_HEIGHT / h))
+        return w * units, h * units
+
+    def resize_free_preview(self, _event):
+        if self.preset.get() == FREE_RATIO and self.preview_dimensions() != self.preview.dimensions:
+            self.draw_preview()
+
+    def draw_preview(self):
+        dimensions = self.preview_dimensions()
+        self.viewport_size_text.set(f"逻辑尺寸 {dimensions[0]} × {dimensions[1]}")
+        elapsed = None if self.animation_start is None else monotonic() - self.animation_start
+        frames = layout(self.root_node, self.assets, dimensions, self.bindings, elapsed, self.hidden.get(),
+                        PREVIEW_STATES[self.preview_state.get()])
+        owner = self.document.record.pack if self.document else None
+        self.preview.show(frames, self.assets, owner, self.selected, dimensions)
+
+    def reset_view(self):
+        self.preview.background_image = None
+        self.preview.reset_view()
+
+    def play(self):
+        if self.root_node is None:
+            return
+        if self.animation_start is None:
+            self.animation_start = monotonic()
+            self.animate()
+        else:
+            self.animation_start = None
+            if self.frame_job is not None:
+                self.after_cancel(self.frame_job)
+                self.frame_job = None
+            self.draw_preview()
+
+    def animate(self):
+        self.frame_job = None
+        if monotonic() - self.animation_start > 10:
+            self.animation_start = None
+        self.draw_preview()
+        if self.animation_start is not None:
+            self.frame_job = self.after(100, self.animate)
+
+    def change(self, path, transform, preferred=None, *, replace=False):
+        if self.document is None:
+            return False
+        try:
+            raw = self.editor_source()
+            data = parse_source(raw)
+            body = obj_at(data, path)
+            changed = transform(body)
+            self.document.source = raw
+            source = self.document.replace(path, changed if replace or changed is not None else body)
+        except (ValueError, KeyError, IndexError, TypeError, RecursionError) as error:
+            self.status.set(f"修改失败 · {error}")
+            return False
+        if raw != source:
+            self.replace_source(raw, source)
+        return self.refresh(preferred)
+
+    def replace_source(self, raw, updated):
+        prefix = 0
+        for old, new in zip(raw, updated):
+            if old != new:
+                break
+            prefix += 1
+        tail = 0
+        while tail < len(raw) - prefix and tail < len(updated) - prefix and raw[-tail - 1] == updated[-tail - 1]:
+            tail += 1
+
+        def index(offset):
+            before = raw[:offset]
+            column = before.rsplit("\n", 1)[-1]
+            return f"{before.count(chr(10)) + 1}.{len(column.encode('utf-16-le')) // 2}"
+
+        self.code.edit_separator()
+        self.code.replace(index(prefix), index(len(raw) - tail), updated[prefix:len(updated) - tail])
+        self.code.edit_separator()
+        self.code.edit_modified(False)
+        self.code._cancel()
+        self.code.highlight_source()
+
+    def set_field(self, path, key, value):
+        try:
+            existing = obj_at(parse_source(self.editor_source()), path)
+        except (KeyError, IndexError, ValueError, TypeError, RecursionError) as error:
+            self.status.set(f"修改失败 · {error}")
+            return False
+        if key in existing:
+            return self.change((*path, key), lambda _: value, path, replace=True)
+        return self.change(path, lambda body: body.update({key: value}), path)
+
+    @staticmethod
+    def shift(value, delta, size):
+        if type(value) in (int, float):
+            return round(max(1, value + delta) if size else value + delta, 2)
+        if isinstance(value, str) and "%" in value:
+            match = re.fullmatch(r"(.*?)\s+([+-])\s+(\d+(?:\.\d+)?)px", value)
+            if match:
+                value, sign, number = match.groups()
+                delta += float(number) * (1 if sign == "+" else -1)
+            return f"{value} {'+' if delta >= 0 else '-'} {abs(delta):.2f}px"
+        return round(delta, 2)
+
+    def move_control(self, path, x, y, resize):
+        frame = next((frame for frame in self.preview.frames if frame.node.path == path), None)
+        if frame:
+            key = "size" if resize else "offset"
+            defaults = frame.rect[2:] if resize else (0, 0)
+            old = vector(frame.properties.get(key), defaults)
+            values = [self.shift(value if value not in ("auto", "default") else default, delta, resize)
+                      for value, default, delta in zip(old, defaults, (x, y))]
+            self.set_field(path, key, values)
+
+    def scroll_properties(self, event):
+        self.inspector.yview_scroll(-int(event.delta / 120), "units")
+        return "break"
+
+    def draw_properties(self):
+        for item in self.fields.winfo_children():
+            item.destroy()
+        node = self.selected
+        self.description.configure(text=f"{node.namespace}.{node.name}  ·  {node.kind}" if node else "请选择控件")
+        if node is None:
+            return
+        term = self.property_filter.get().strip().casefold()
+        textures = self.control_textures(node)
+        row = self.draw_item_property(node, self.draw_textures(node, textures, term), term)
+        if not node.path:
+            tk.Label(self.fields, text="继承来的子控件可在定义它的文件中编辑。", bg=CARD, fg=MUTED, anchor="w",
+                     wraplength=240, justify="left").grid(row=row, column=0, columnspan=2, sticky="w", padx=7, pady=5)
+            return
+        texture_keys = {key for part, key, *_ in textures if part is node}
+        groups = {**GROUPS, "控件属性": TYPE_FIELDS.get(node.kind, {})}
+        names = {key for group in groups.values() for key in group}
+        groups["其他属性"] = {key: (key, value) for key, value in node.properties.items() if key not in names}
+        for title, fields in groups.items():
+            shown = {key: pair for key, pair in fields.items()
+                     if key.removesuffix("|default") not in texture_keys
+                     and (not term or term in key.casefold() or term in pair[0].casefold())}
+            if not shown:
+                continue
+            tk.Label(self.fields, text=title, bg=FIELD, fg=INK, anchor="w", font=(FONT, 10), padx=7, pady=4).grid(
+                row=row, column=0, columnspan=2, sticky="ew", pady=(5, 2))
+            row += 1
+            for key, (label, default) in shown.items():
+                self.field(row, node, key, label, node.properties.get(key, node.kind if key == "type" else default))
+                row += 1
+        actions = tk.Frame(self.fields, bg=CARD)
+        actions.grid(row=row, column=0, columnspan=2, sticky="ew", padx=5, pady=6)
+        button(actions, "新增变量", partial(self.add_property, "$")).pack(side="left", padx=2)
+        button(actions, "新增属性", self.add_property).pack(side="left", padx=2)
+
+    def draw_item_property(self, node, row, term):
+        if node.properties.get("renderer") != "inventory_item_renderer" or (term and term not in "物品渲染 道具材质 inventory_item_renderer"):
+            return row
+        props, _ = effective(node, PREVIEW_VARIABLES | node.inherited_variables,
+                             PREVIEW_BINDINGS | self.bindings, self.assets, None)
+        key = item_properties(props)
+        tk.Label(self.fields, text="物品渲染", bg=FIELD, fg=INK, anchor="w", font=(FONT, 10), padx=7, pady=4).grid(
+            row=row, column=0, columnspan=2, sticky="ew", pady=(5, 2))
+        tk.Label(self.fields, text="道具材质", bg=CARD, fg=INK).grid(row=row + 1, column=0, sticky="w", padx=7)
+        text = key[0] if key else "等待物品绑定或 ID 未收录"
+        label = tk.Label(self.fields, text=text, bg=CARD, fg=INK, compound="left", padx=6, pady=4, wraplength=160)
+        label.grid(row=row + 1, column=1, sticky="w")
+        if key and (art := self.assets.item_art.icon(*key)):
+            label.item_image = ImageTk.PhotoImage(ImageOps.contain(art, (40, 40), NEAREST), master=label)
+            label.configure(image=label.item_image)
+        return row + 2
+
+    def control_textures(self, node):
+        """Show this control's own textures and visual states of interactive controls."""
+        bindings = PREVIEW_BINDINGS | self.bindings
+        root_vars = PREVIEW_VARIABLES | node.inherited_variables
+        props, scope = effective(node, root_vars, bindings, self.assets, None)
+        slots = {}
+        for key, value in node.properties.items():
+            name = key.removesuffix("|default")
+            if isinstance(value, str) and (name == "texture" or name.startswith("$") and name.endswith("_texture")):
+                slots[name] = props.get(key) if name == "texture" else visual_value(scope.get(name), scope | bindings)
+        entries = []
+        represented = set()
+
+        def visit(part, title, values, variables):
+            if "texture" in part.properties:
+                alias = part.properties["texture"]
+                seen = set()
+                while isinstance(alias, str) and alias.startswith("$") and alias not in slots and alias not in seen:
+                    seen.add(alias)
+                    alias = variables.get(alias)
+                value = values.get("texture")
+                slot = alias if isinstance(alias, str) and alias in slots and variables.get(alias) == scope.get(alias) else None
+                if part is node:
+                    slot = slot or "texture"
+                if slot:
+                    represented.add(slot)
+                label = TEXTURE_LABELS.get(slot, slot) if slot and slot != "texture" else title or "贴图"
+                owner, key = (node, slot) if slot else (part, "texture")
+                if isinstance(value, str):
+                    entries.append((owner, key, label, value, values))
+            if part is not node or node.kind not in ("button", "toggle", "slider", "edit_box", "dropdown"):
+                return
+            states = {value for key, value in values.items() if key.endswith("_control") and isinstance(value, str)}
+            for child in node.children:
+                if child.kind != "image" and child.name not in states:
+                    continue
+                child_values, child_vars = effective(child, variables, bindings, self.assets, None)
+                visit(child, child.name, child_values, child_vars)
+
+        visit(node, "", props, scope)
+        for key, value in slots.items():
+            if key not in represented and isinstance(value, str):
+                entries.append((node, key, TEXTURE_LABELS.get(key, key), value, {}))
+        if node.kind == "image" and "texture" not in node.properties:
+            entries.insert(0, (node, "texture", "贴图", "", {}))
+        return entries
+
+    def draw_textures(self, node, textures, term):
+        rows = [entry for entry in textures if not term or any(term in str(item).casefold() for item in entry[1:4])]
+        if not rows:
+            return 0
+        tk.Label(self.fields, text="控件贴图", bg=FIELD, fg=INK, anchor="w", font=(FONT, 10), padx=7, pady=4).grid(
+            row=0, column=0, columnspan=2, sticky="ew", pady=(5, 2))
+        owner = self.document.record.pack
+        choices = {path.removeprefix("textures/"): path for path in self.assets.textures}
+        for row, (part, key, label, value, props) in enumerate(rows, 1):
+            tk.Label(self.fields, text=label, bg=CARD, fg=INK, wraplength=92, justify="left", anchor="w").grid(
+                row=row, column=0, sticky="nw", padx=(7, 3), pady=5)
+            area = tk.Frame(self.fields, bg=CARD)
+            area.grid(row=row, column=1, sticky="ew", padx=(0, 6), pady=3)
+            visual = tk.Label(area, bg=FIELD, fg=MUTED, text="无贴图" if not value else "未找到")
+            visual.pack(side="left", padx=(0, 5))
+            path = self.assets.texture(value, owner)
+            if path:
+                try:
+                    image = load_image(path, path.stat().st_mtime_ns)
+                    if "uv" in props or "uv_size" in props:
+                        metadata = path.with_suffix(".json")
+                        meta = texture_metadata(metadata, metadata.stat().st_mtime_ns) if metadata.is_file() and not linked(metadata) else {}
+                        image = image_region(image, props, meta, (40, 40), 1)
+                    if image is not None:
+                        thumb = Image.new("RGBA", (40, 40))
+                        art = ImageOps.contain(image, (40, 40), NEAREST)
+                        thumb.paste(art, ((40 - art.width) // 2, (40 - art.height) // 2))
+                        visual.texture_image = ImageTk.PhotoImage(thumb, master=visual)
+                        visual.configure(text="", image=visual.texture_image)
+                except (OSError, ValueError, Image.DecompressionBombError):
+                    visual.configure(text="无法预览")
+            if part.path:
+                action = partial(self.set_field, part.path, key)
+                picker = dropdown(area, width=10, editable=True)
+                picker.set(value)
+                picker.configure(postcommand=lambda combo=picker: combo.configure(values=tuple(choices)))
+
+                def apply(_event, combo=picker, update=action):
+                    selected = combo.get()
+                    update(choices.get(selected, selected))
+                    return "break"
+
+                picker.bind("<<ComboboxSelected>>", apply)
+                picker.bind("<Return>", apply)
+                picker.pack(side="left", fill="x", expand=True)
+                editable = obj_at(self.data, part.path)
+                if key in editable:
+                    def remove(body, field=key):
+                        body.pop(field, None)
+                    button(area, "−", partial(self.change, part.path, remove, part.path), width=2).pack(side="right")
+            else:
+                tk.Label(area, text=value if value else "未指定", bg=CARD, fg=MUTED,
+                         wraplength=148, justify="left").pack(side="left", fill="x")
+        return len(rows) + 1
+
+    def field(self, row, node, key, label, value):
+        tk.Label(self.fields, text=label, bg=CARD, fg=INK, font=(FONT, 10), wraplength=92, justify="left",
+                 anchor="w").grid(row=row, column=0, sticky="nw", padx=(7, 3), pady=5)
+        box = tk.Frame(self.fields, bg=CARD)
+        box.grid(row=row, column=1, sticky="ew", padx=(0, 6), pady=3)
+        action = partial(self.set_field, node.path, key)
+        if key in obj_at(self.data, node.path) and key != "type":
+            def remove(body):
+                body.pop(key, None)
+            button(box, "−", partial(self.change, node.path, remove, node.path), width=2).pack(side="right")
+        if type(value) is bool:
+            var = tk.BooleanVar(box, value=value)
+            control = checkbox(box, "", var, style="Property.TCheckbutton", command=lambda: action(var.get()))
+            control.variable = var
+        elif key in ("type", "anchor_from", "anchor_to", "texture", "text_alignment", "orientation") and isinstance(value, str):
+            options = {"type": tuple(CONTROLS.items()), "anchor_from": ANCHOR_LABELS, "anchor_to": ANCHOR_LABELS,
+                       "text_alignment": (("left", "左"), ("center", "居中"), ("right", "右")),
+                       "orientation": (("vertical", "纵向"), ("horizontal", "横向"))}
+            pairs = (tuple((path, path.removeprefix("textures/")) for path in self.assets.textures)
+                     if key == "texture" else options[key])
+            control = self.choice(box, value, pairs, action, editable=key == "texture")
+        elif key == "color" and isinstance(value, list) and len(value) in (3, 4):
+            channels = rgb(value)
+            color = "#{:02x}{:02x}{:02x}".format(*channels)
+
+            def pick():
+                selected, _ = colorchooser.askcolor(color=color, parent=self)
+                if selected:
+                    action([round(channel / 255, 5) for channel in selected] + value[3:])
+
+            control = tk.Button(box, text=color, bg=color, fg="#1a1a1a" if sum(channels) >= 420 else "white",
+                                activebackground=color, command=pick, relief="flat")
+        elif isinstance(value, str) and (key == "text" or "\n" in value):
+            control = tk.Text(box, width=12, height=3, bg=FIELD, fg=INK, font=(FONT, 10), insertbackground=INK,
+                              relief="flat", wrap="word")
+            control.insert("1.0", value)
+            button(box, "应用", lambda: action(control.get("1.0", "end-1c"))).pack(side="right")
+        elif (key in ("offset", "size", "min_size", "max_size", "clip_offset", "uv", "uv_size", "grid_dimensions")
+                and isinstance(value, list) and len(value) == 2):
+            control = tk.Frame(box, bg=CARD)
+            vars_ = [tk.StringVar(control, item if isinstance(item, str) else json_text(item)) for item in value]
+            control.columnconfigure((0, 1), weight=1, uniform="xy")
+            for column, var in enumerate(vars_):
+                field = text_input(control, width=1, textvariable=var)
+                field.grid(row=0, column=column, sticky="ew", padx=(0, 2))
+                field.bind("<Return>", lambda _: action([self.unit(var.get()) for var in vars_]))
+            button(box, "应用", lambda: action([self.unit(var.get()) for var in vars_]),
+                   style="Icon.TButton").pack(side="right")
+        elif isinstance(value, (dict, list)) or value is None:
+            control = button(box, "编辑 JSON", partial(self.json_dialog, label, value, action))
+        else:
+            control = ttk.Spinbox(box, from_=-1000000, to=1000000, increment=0.05 if isinstance(value, float) else 1,
+                                  width=8) if type(value) in (int, float) else text_input(box, width=9)
+            control.insert(0, str(value))
+
+            def apply(_event=None):
+                try:
+                    result = type(value)(control.get())
+                    if type(value) is float and (not -1000000 <= result <= 1000000 or key == "alpha" and not 0 <= result <= 1):
+                        raise ValueError
+                except ValueError:
+                    self.status.set(f"{label} 的数值无效")
+                else:
+                    action(result)
+                return "break"
+
+            control.bind("<Return>", apply)
+            button(box, "应用", apply).pack(side="right")
+        if isinstance(control, ttk.Checkbutton):
+            control.pack(side="left", padx=(2, 0), pady=3)
+        else:
+            control.pack(side="left", fill="x", expand=True)
+        if not isinstance(control, ttk.Combobox):
+            control.bind("<MouseWheel>", self.scroll_properties, add="+")
+
+    @staticmethod
+    def unit(value):
+        if re.fullmatch(r"[+-]?\d+(?:\.\d+)?", value.strip()):
+            return float(value) if "." in value else int(value)
+        return value
+
+    @staticmethod
+    def choice(parent, value, pairs, action, *, editable):
+        labels = {f"{label} · {key}" if label != key else key: key for key, label in pairs}
+        current = next((label for label in labels if labels[label] == value), value)
+        control = dropdown(parent, values=tuple(labels) if current in labels else (current, *labels),
+                           width=10, editable=editable)
+        control.set(current)
+
+        def apply(_event=None):
+            action(labels.get(control.get(), control.get()))
+            return "break"
+
+        control.bind("<<ComboboxSelected>>", apply, add="+")
+        if editable:
+            control.bind("<Return>", apply)
+        return control
+
+
+    def json_dialog(self, title, data, action):
+        dialog = EditorDialog(self, title)
+        body = tk.Frame(dialog, bg=CARD, padx=10, pady=8)
+        body.pack(fill="both", expand=True)
+        panel, editor = source_area(body, 12)
+        panel.pack(fill="both", expand=True)
+        editor.insert("1.0", json_text(data))
+        error = tk.StringVar(body)
+        tk.Label(body, textvariable=error, bg=CARD, fg="#f4a4a4", anchor="w").pack(fill="x", pady=3)
+
+        def confirm():
+            try:
+                value, _ = parse_jsonc(editor.get("1.0", "end-1c"))
+                if type(data) in (dict, list) and type(value) is not type(data):
+                    raise ValueError("请保留原有的对象或数组类型")
+            except (ValueError, RecursionError) as exc:
+                error.set(str(exc))
+                return
+            action(value)
+            dialog.destroy()
+
+        button(body, "应用", confirm).pack(side="right")
+        dialog.geometry("590x420")
+        dialog.show()
+        editor.focus_set()
+
+    def edit_bindings(self):
+        def update(values):
+            self.bindings = values
+            self.draw_properties()
+            self.draw_preview()
+        self.json_dialog("预览绑定值", self.bindings, update)
+
+    def add_property(self, prefix=""):
+        node = self.selected
+        if not node or not node.path:
+            return
+        name = ask_text("新增变量" if prefix else "新增属性", "键名", parent=self, initialvalue=prefix)
+        if name in (None, "", prefix):
+            return
+        if name in (*node.properties, "controls", "modifications") or not name.startswith(prefix):
+            self.status.set("属性已存在，或键名无效")
+            return
+        self.json_dialog(name, None, partial(self.set_field, node.path, name))
+
+    def ask_name(self, title, initial):
+        result = ask_text(title, "控件名称；继承写法为 名称@命名空间.控件", parent=self, initialvalue=initial)
+        if result and not CONTROL_NAME.fullmatch(result):
+            self.status.set("控件名称或引用格式无效")
+            return None
+        return result or None
+
+    @staticmethod
+    def repeated(data, name, ignored=None):
+        return isinstance(data, dict) and any(
+            key != ignored and key.split("@", 1)[0] == name.split("@", 1)[0] for key in data)
+
+    def add_control(self, library):
+        if self.document is None or self.document.record.kind != "界面":
+            self.status.set("请先打开或新建界面文件")
+            return
+        selected = self.library[library].focus()
+        if not selected or selected.startswith("category:"):
+            return
+        kind = selected if library == "native" else "panel"
+        initial = f"new_{kind}" if library == "native" else f"new_control@{selected}"
+        name = self.ask_name("新增控件", initial)
+        if not name or not self.refresh():
+            return
+        if self.selected and self.selected.path is None:
+            self.status.set("请选择当前文件中定义的父控件")
+            return
+        path = self.selected.path if self.selected and kind != "screen" else ()
+        body = obj_at(self.data, path)
+        value = {} if "@" in name else control_data(kind)
+        if not path:
+            if self.repeated(body, name):
+                self.status.set("根控件名称重复")
+                return
+            self.change((), lambda root: root.update({name: value}), (name,))
+            return
+        children = body.get("controls", [])
+        if not isinstance(children, list) or any(self.repeated(child, name) for child in children):
+            self.status.set("子控件名称重复，或 controls 不是数组")
+            return
+        self.change(path, lambda parent: parent.setdefault("controls", []).append({name: value}),
+                    (*path, "controls", len(children), name))
+
+    def rename(self):
+        node = self.selected
+        if not node or not node.path:
+            return
+        name = self.ask_name("名称和控件继承", node.key)
+        path = node.path
+        if not name or name == node.key or not self.refresh(path):
+            return
+        previous, parent = path[-1], path[:-1]
+        if len(path) == 1 and previous not in self.data:
+            return
+        try:
+            siblings = obj_at(self.data, path[:-2]) if parent else [self.data]
+        except (KeyError, IndexError, TypeError):
+            return
+        if any(self.repeated(body, name, previous) for body in siblings):
+            self.status.set("同级控件名称重复")
+            return
+        self.change(parent, lambda body: {(name if key == previous else key): val for key, val in body.items()},
+                    (*parent, name))
+
+    def duplicate(self):
+        node = self.selected
+        if not node or not node.path or not self.refresh(node.path):
+            return
+        path = node.path
+        name = self.ask_name("复制控件", node.key.replace("@", "_copy@", 1) if "@" in node.key else node.key + "_copy")
+        if not name:
+            return
+        try:
+            data = obj_at(self.data, path)
+            source = obj_at(self.data, path[:-2]) if len(path) > 1 else self.data
+        except (KeyError, TypeError, IndexError):
+            return
+        if len(path) == 1:
+            if self.repeated(source, name):
+                self.status.set("根控件名称重复")
+                return
+            self.change((), lambda body: body.update({name: data}), (name,))
+        else:
+            if any(self.repeated(body, name) for body in source):
+                self.status.set("同级控件名称重复")
+                return
+            self.change(path[:-2], lambda body: body.append({name: data}), (*path[:-2], len(source), name))
+
+    def remove(self):
+        node = self.selected
+        if not node or not node.path:
+            return
+        path = node.path
+        parent = path[:-1]
+        if parent and len(obj_at(self.data, parent)) == 1:
+            parent, index = path[:-2], path[-2]
+            preferred = path[:-3]
+        else:
+            index, preferred = path[-1], None
+
+        def drop(body):
+            del body[index]
+        self.change(parent, drop, preferred)
+
+    def undo(self):
+        self.history(self.code.edit_undo)
+
+    def redo(self):
+        self.history(self.code.edit_redo)
+
+    def history(self, action):
+        try:
+            action()
+        except tk.TclError:
+            return
+        self.refresh()
+
+    def new_file(self):
+        if self.assets is None or not self.assets.packs or not self.can_discard():
+            return
+        name = ask_text("新建 JSON UI", "文件名和命名空间使用字母、数字及下划线", parent=self, initialvalue="new_ui")
+        if not name:
+            return
+        if not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", name) or os.path.isreserved(name):
+            self.status.set("文件名或命名空间无效")
+            return
+        packs = self.assets.packs
+        default = self.document.record.pack if self.document else packs[0]
+        pack = default
+        if len(packs) > 1:
+            label = ask_text("选择资源包", "可用资源包\n" + "\n".join(path.name for path in packs),
+                             parent=self, initialvalue=default.name)
+            pack = next((path for path in packs if path.name == label), None)
+            if pack is None:
+                self.status.set("请选择项目内的资源包")
+                return
+        path = pack / "ui" / (name + ".json")
+        if path.exists():
+            self.status.set("文件已存在")
+            return
+        record = Configuration(path, pack, self.assets.root, "界面", "资源包", name)
+        try:
+            self.document = Document(record, json_text({"namespace": name, "main": control_data("screen")}) + "\n")
+        except (OSError, ValueError) as error:
+            self.status.set(str(error))
+            return
+        self.load_document()
+
+    def save(self):
+        if self.document is None or not self.refresh():
+            return False
+        try:
+            self.document.save()
+        except (OSError, ValueError, RecursionError) as error:
+            self.status.set(f"保存失败 · {error}")
+            return False
+        current = self.document.record
+        self.assets.records[current.path] = current
+        if current.path.name == "_ui_defs.json":
+            self.update_registrations(current.pack, self.data)
+        self.draw_files()
+        self.status.set(f"已保存 · {current.relative}")
+        return True
+
+    def update_registrations(self, pack, data):
+        values = data.get("ui_defs", [])
+        paths = {item.replace("\\", "/") for item in values if isinstance(item, str)} if isinstance(values, list) else set()
+        for path, record in self.assets.records.items():
+            if record.pack == pack:
+                if record.relative in paths:
+                    self.assets.registered.add(path)
+                else:
+                    self.assets.registered.discard(path)
+
+    def register_file(self):
+        if self.document is None or self.document.record.kind != "界面" or not self.save():
+            return
+        current = self.document.record
+        if current.path in self.assets.registered:
+            self.status.set("界面已注册")
+            return
+        path = current.pack / "ui" / "_ui_defs.json"
+        record = Configuration(path, current.pack, current.root, "界面配置", "资源包", "_ui_defs")
+        try:
+            registration = Document(record, None if path.exists() else '{\n    "ui_defs": []\n}\n')
+            data = parse_source(registration.source)
+            values = data.get("ui_defs")
+            if not isinstance(values, list):
+                raise ValueError("现有 _ui_defs.json 缺少 ui_defs 数组")
+            if current.relative not in {item.replace("\\", "/") for item in values if isinstance(item, str)}:
+                values.append(current.relative)
+                registration.source = registration.replace(("ui_defs",), values)
+                registration.save()
+            self.assets.records[path] = record
+            self.update_registrations(current.pack, data)
+            self.draw_files()
+            self.status.set(f"已注册 · {current.relative}")
+        except (OSError, ValueError, RecursionError) as error:
+            self.status.set(f"界面已保存，注册失败 · {error}")
+
+    def matching_session(self):
+        if self.document is None:
+            return None
+        pack = self.document.record.pack
+        for session in reversed(tuple(self.sessions())):
+            sync = getattr(session.debug, "pack_sync", None)
+            if sync and session.process.poll() is None and session.exit_state != "closing" and any(
+                    source == pack for source in sync.sources.values()):
+                return session
+        return None
+
+    def save_reload(self):
+        if self.busy or not self.save():
+            return
+        session = self.matching_session()
+        if session is None:
+            self.status.set("界面已保存。当前作品没有可同步的本地调试会话。")
+            return
+        from game_testing.ui_reload import reload_game_ui
+        self.background("正在同步界面并等待游戏重载…", "status", lambda: reload_game_ui(session)["message"])
+
+    def capture(self):
+        session = self.matching_session()
+        if session is None:
+            self.status.set("当前作品没有可用的本地调试会话")
+            return
+        from game_testing.ui_reload import game_window
+
+        def image():
+            shot = ImageGrab.grab(window=game_window(session))
+            if shot.convert("L").getextrema() == (0, 0):
+                raise ValueError("游戏窗口没有可抓取的画面")
+            shot.thumbnail((1440, 900))
+            return shot
+
+        self.background("正在获取测试窗口画面…", "capture", image)

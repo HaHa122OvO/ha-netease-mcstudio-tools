@@ -1,0 +1,343 @@
+"在 Tk 子窗口中显示带深度测试的 OpenGL 方块模型。"
+import ctypes as c
+from ctypes import wintypes as w
+from math import hypot, sqrt
+import tkinter as tk
+
+from PIL import Image
+
+from .scene import SHADES, camera_axes, dot, face_vertices, pick_block, section_faces
+
+
+class PixelFormat(c.Structure):
+    _fields_ = [
+        ("size", w.WORD), ("version", w.WORD), ("flags", w.DWORD),
+        *((name, w.BYTE) for name in ("pixel_type", "color_bits", "red_bits", "red_shift", "green_bits", "green_shift",
+                                      "blue_bits", "blue_shift", "alpha_bits", "alpha_shift", "accum_bits", "accum_red",
+                                      "accum_green", "accum_blue", "accum_alpha", "depth_bits", "stencil_bits",
+                                      "aux_buffers", "layer_type", "reserved")),
+        ("layer_mask", w.DWORD), ("visible_mask", w.DWORD), ("damage_mask", w.DWORD),
+    ]
+
+
+def graphics_api():
+    user, gdi, driver = (c.WinDLL(name) for name in ("user32", "gdi32", "opengl32"))
+    uint, integer, floating, double, pointer = c.c_uint, c.c_int, c.c_float, c.c_double, c.c_void_p
+    hd, hwnd = w.HDC, w.HWND
+
+    def bind(dll, declarations):
+        for key, returns, *arguments in declarations:
+            method = getattr(dll, key)
+            method.restype, method.argtypes = returns, arguments
+
+    bind(user, [("GetDC", hd, hwnd), ("ReleaseDC", integer, hwnd, hd)])
+    bind(gdi, [("ChoosePixelFormat", integer, hd, c.POINTER(PixelFormat)),
+               ("SetPixelFormat", w.BOOL, hd, integer, c.POINTER(PixelFormat)),
+               ("SwapBuffers", w.BOOL, hd)])
+    bind(driver, [
+        ("wglCreateContext", pointer, hd), ("wglDeleteContext", w.BOOL, pointer),
+        ("wglMakeCurrent", w.BOOL, hd, pointer),
+        ("glViewport", None, integer, integer, integer, integer),
+        ("glClearColor", None, floating, floating, floating, floating),
+        ("glClear", None, uint), ("glEnable", None, uint), ("glDisable", None, uint),
+        ("glAlphaFunc", None, uint, floating), ("glBlendFunc", None, uint, uint),
+        ("glDepthMask", None, c.c_ubyte),
+        ("glClipPlane", None, uint, c.POINTER(double)),
+        ("glMatrixMode", None, uint), ("glLoadIdentity", None),
+        ("glOrtho", None, *([double] * 6)),
+        ("glMultMatrixf", None, c.POINTER(floating)), ("glTranslatef", None, floating, floating, floating),
+        ("glColor3f", None, floating, floating, floating),
+        ("glBindTexture", None, uint, uint), ("glGenTextures", None, integer, c.POINTER(uint)),
+        ("glDeleteTextures", None, integer, c.POINTER(uint)),
+        ("glTexParameteri", None, uint, uint, integer),
+        ("glTexImage2D", None, uint, integer, integer, integer, integer, integer, uint, uint, pointer),
+        ("glInterleavedArrays", None, uint, integer, pointer), ("glDrawArrays", None, uint, integer, integer),
+        ("glDisableClientState", None, uint),
+        ("glLineWidth", None, floating), ("glBegin", None, uint), ("glVertex3f", None, floating, floating, floating),
+        ("glEnd", None), ("glReadPixels", None, integer, integer, integer, integer, uint, uint, pointer),
+        ("glGetString", c.c_char_p, uint),
+    ])
+    return user, gdi, driver
+
+
+class Surface:
+    "管理子窗口的像素格式和纹理生命周期。"
+
+    def __init__(self, hwnd):
+        self.user, self.gdi, self.gl = graphics_api()
+        self.hwnd = hwnd
+        self.context = None
+        self.dc = self.user.GetDC(hwnd)
+        fmt = PixelFormat(size=c.sizeof(PixelFormat), version=1, flags=0x25, color_bits=24, depth_bits=24)
+        pixel = self.gdi.ChoosePixelFormat(self.dc, c.byref(fmt)) if self.dc else 0
+        if not pixel or not self.gdi.SetPixelFormat(self.dc, pixel, c.byref(fmt)):
+            self.close()
+            raise ValueError("无法初始化 3D 视口的像素格式")
+        self.context = self.gl.wglCreateContext(self.dc)
+        if not self.context:
+            self.close()
+            raise ValueError("无法创建 OpenGL 视口")
+        self.textures = {}
+        self.transparent = set()
+        self.centers = {}
+        self.activate()
+        self.gl.glEnable(0x0B71)  # 深度测试
+        self.gl.glEnable(0x0BC0)  # 丢弃贴图透明像素
+        self.gl.glAlphaFunc(0x0204, 0.15)
+        self.gl.glBlendFunc(0x0302, 0x0303)
+
+    def activate(self):
+        if not self.gl.wglMakeCurrent(self.dc, self.context):
+            raise ValueError("无法激活 OpenGL 视口")
+
+    def upload(self, scene):
+        self.activate()
+        if self.textures:
+            self.gl.glDeleteTextures(len(self.textures), (c.c_uint * len(self.textures))(*self.textures.values()))
+            self.textures.clear()
+        self.transparent.clear()
+        self.centers.clear()
+        for name, image in scene.materials.images.items():
+            if any(key in name[0].lower() for key in ("glass", "water", "ice", "slime", "honey")):
+                self.transparent.add(name)
+            texture = c.c_uint()
+            self.gl.glGenTextures(1, c.byref(texture))
+            self.gl.glBindTexture(0x0DE1, texture.value)
+            for parameter in (0x2800, 0x2801):
+                self.gl.glTexParameteri(0x0DE1, parameter, 0x2600)  # 最近邻过滤
+            for parameter in (0x2802, 0x2803):
+                self.gl.glTexParameteri(0x0DE1, parameter, 0x2900)
+            dimensions = tuple(1 << (side-1).bit_length() for side in image.size)
+            if dimensions != image.size:
+                image = image.resize(dimensions, Image.Resampling.NEAREST)
+            pixels = c.create_string_buffer(image.tobytes())
+            self.gl.glTexImage2D(0x0DE1, 0, 0x1908, *image.size, 0, 0x1908, 0x1401, pixels)
+            self.textures[name] = texture.value
+        for (name, side), vertices in scene.batches.items():
+            if name in self.transparent:
+                count = len(vertices) // 5
+                self.centers[(name, side)] = tuple(sum(vertices[i::5]) / count for i in (2, 3, 4))
+
+    def close(self):
+        if self.context:
+            self.gl.wglMakeCurrent(None, None)
+            self.gl.wglDeleteContext(self.context)
+            self.context = None
+        if self.dc:
+            self.user.ReleaseDC(self.hwnd, self.dc)
+            self.dc = None
+
+
+class StructureViewport(tk.Frame):
+    "正交 3D 视口，支持绕模型转动、平移、缩放及方块拾取。"
+
+    def __init__(self, owner, selected, failure):
+        super().__init__(owner, bg="#232829", width=550, height=450)
+        self.selected_callback, self.failure = selected, failure
+        self.scene = self.surface = self.job = self.drag = self.selection = None
+        self.section = None
+        self.section_batches = {}
+        self.broken = False
+        self.yaw, self.pitch = 38, 30
+        self.zoom, self.pan = 1.0, (0.0, 0.0)
+        self.bind("<Map>", self.schedule)
+        self.bind("<Expose>", self.schedule)
+        self.bind("<Configure>", self.schedule)
+        self.bind("<Destroy>", self.destroy_surface)
+        for mouse_button in (1, 2, 3):
+            self.bind(f"<ButtonPress-{mouse_button}>", self.start_drag)
+            self.bind(f"<B{mouse_button}-Motion>", self.motion)
+            self.bind(f"<ButtonRelease-{mouse_button}>", self.finish_drag)
+        self.bind("<MouseWheel>", self.wheel)
+
+    def set_scene(self, scene):
+        self.scene, self.selection = scene, None
+        self.section = None
+        self.section_batches = {}
+        if self.surface is not None:
+            self.surface.upload(scene)
+        self.reset()
+
+    def set_section(self, axis=None, coordinate=None):
+        section = (axis, coordinate) if axis is not None and self.scene and coordinate < self.scene.structure.size[axis] else None
+        if section == self.section:
+            return
+        self.section = section
+        self.section_batches = section_faces(self.scene, *section) if section else {}
+        if section and self.selection and self.selection[axis] >= coordinate:
+            self.selection = None
+            self.selected_callback(None)
+        self.schedule()
+
+    def reset(self):
+        self.yaw, self.pitch = 38, 30
+        self.zoom, self.pan = 1.0, (0.0, 0.0)
+        self.schedule()
+
+    def orientation(self, yaw, pitch):
+        self.yaw, self.pitch = yaw, pitch
+        self.zoom, self.pan = 1.0, (0.0, 0.0)
+        self.schedule()
+
+    def scale(self, width, height, zoom=None):
+        low, high = self.scene.bounds
+        diameter = sqrt(sum((a-b)**2 for a, b in zip(low, high)))
+        return max(1e-6, diameter * 0.58 / (min(width, height)/2) / (zoom if zoom is not None else self.zoom))
+
+    def schedule(self, _event=None):
+        if self.job is None and self.scene and not self.broken and self.winfo_ismapped():
+            self.job = self.after(15, self.redraw)
+
+    def redraw(self):
+        self.job = None
+        if not self.winfo_ismapped():
+            return
+        try:
+            if self.surface is None:
+                self.surface = Surface(self.winfo_id())
+                self.surface.upload(self.scene)
+            self.paint(self.winfo_width(), self.winfo_height(), self.yaw, self.pitch, self.zoom, self.pan, self.selection)
+            self.surface.gdi.SwapBuffers(self.surface.dc)
+        except (OSError, ValueError, c.ArgumentError) as error:
+            self.broken = True
+            self.failure(str(error))
+
+    def paint(self, width, height, yaw, pitch, zoom, pan, selection=None):
+        width, height = max(1, width), max(1, height)
+        self.surface.activate()
+        gl = self.surface.gl
+        gl.glViewport(0, 0, width, height)
+        gl.glClearColor(0.145, 0.165, 0.175, 1)
+        gl.glClear(0x4100)
+        scale = self.scale(width, height, zoom)
+        px, py = width * scale/2, height * scale/2
+        gx, gy = pan
+        depth = sum(self.scene.structure.size) + 100
+        gl.glMatrixMode(0x1701)
+        gl.glLoadIdentity()
+        gl.glOrtho(-px-gx, px-gx, -py-gy, py-gy, -depth, depth)
+        gl.glMatrixMode(0x1700)
+        gl.glLoadIdentity()
+        right, up, toward = camera_axes(yaw, pitch)
+        matrix = [value for i in range(3) for value in (right[i], up[i], toward[i], 0)] + [0, 0, 0, 1]
+        gl.glMultMatrixf((c.c_float * 16)(*matrix))
+        low, high = self.scene.bounds
+        gl.glTranslatef(*(-(a+b)/2 for a, b in zip(low, high)))
+        if self.section:
+            axis, coordinate = self.section
+            plane = (c.c_double * 4)(0, 0, 0, coordinate + 0.00001)
+            plane[axis] = -1
+            gl.glClipPlane(0x3000, plane)
+            gl.glEnable(0x3000)
+        for key, vertices in self.scene.batches.items():
+            if key[0] not in self.surface.transparent:
+                self.draw_batch(key, vertices)
+        if self.surface.centers:
+            gl.glEnable(0x0BE2)
+            gl.glDepthMask(False)
+            for key in sorted(self.surface.centers, key=lambda key: dot(toward, self.surface.centers[key])):
+                self.draw_batch(key, self.scene.batches[key])
+            gl.glDepthMask(True)
+            gl.glDisable(0x0BE2)
+        for key, vertices in self.section_batches.items():
+            self.draw_batch(key, vertices)
+        gl.glDisable(0x3000)
+        gl.glDisable(0x0DE1)
+        if selection is not None:
+            self.outline(selection)
+
+    def draw_batch(self, key, vertices):
+        name, side = key
+        gl = self.surface.gl
+        if name:
+            gl.glEnable(0x0DE1)
+            gl.glBindTexture(0x0DE1, self.surface.textures[name])
+            tone = SHADES[side]
+            gl.glColor3f(tone, tone, tone)
+        else:
+            gl.glDisable(0x0DE1)
+            gl.glColor3f(0.52, 0.40, 0.55)
+        gl.glInterleavedArrays(0x2A27, 0, vertices.buffer_info()[0])
+        gl.glDrawArrays(0x0007, 0, len(vertices)//5)
+
+    def outline(self, selection):
+        gl = self.surface.gl
+        gl.glDisable(0x0B71)
+        gl.glColor3f(0.7, 1.0, 0.8)
+        gl.glLineWidth(1.7)
+        for side in range(6):
+            gl.glBegin(0x0002)
+            for coordinate in face_vertices((-0.01, -0.01, -0.01, 1.01, 1.01, 1.01), side):
+                gl.glVertex3f(*(a+b for a,b in zip(coordinate, selection)))
+            gl.glEnd()
+        gl.glEnable(0x0B71)
+
+    def start_drag(self, event):
+        if self.scene is None:
+            return
+        self.focus_set()
+        self.drag = event.num, event.x, event.y, self.yaw, self.pitch, self.pan, False
+
+    def motion(self, event):
+        if not self.drag:
+            return
+        mode, x, y, yaw, pitch, pan, moved = self.drag
+        dx, dy = event.x - x, event.y - y
+        if not moved and hypot(dx, dy) < 4:
+            return
+        self.drag = (*self.drag[:-1], True)
+        if mode == 1:
+            self.yaw = (yaw + dx * 0.6) % 360
+            self.pitch = max(-89, min(89, pitch + dy * 0.6))
+        else:
+            scale = self.scale(max(1, self.winfo_width()), max(1, self.winfo_height()))
+            self.pan = pan[0] + dx * scale, pan[1] - dy * scale
+        self.schedule()
+
+    def finish_drag(self, event):
+        drag, self.drag = self.drag, None
+        if drag and drag[0] == 1 and not drag[-1]:
+            self.pick(event.x, event.y)
+
+    def wheel(self, event):
+        if self.scene is not None:
+            self.zoom = max(0.08, min(40, self.zoom * 1.14 ** max(-4, min(4, event.delta/120))))
+            self.schedule()
+
+    def pick(self, x, y):
+        if self.scene is None:
+            return
+        width, height = max(1, self.winfo_width()), max(1, self.winfo_height())
+        scale = self.scale(width, height)
+        right, up, toward = camera_axes(self.yaw, self.pitch)
+        low, high = self.scene.bounds
+        dx = (x-width/2)*scale - self.pan[0]
+        dy = (height/2-y)*scale - self.pan[1]
+        distance = sum(self.scene.structure.size) + 10
+        origin = tuple((low[i]+high[i])/2 + dx*right[i] + dy*up[i] + distance*toward[i] for i in range(3))
+        hit = pick_block(self.scene.structure, origin, tuple(-part for part in toward), self.section)
+        self.selection = hit[0] if hit else None
+        self.selected_callback(hit)
+        self.schedule()
+
+    def snapshot(self, angles=None):
+        if self.surface is None or self.scene is None:
+            raise ValueError("请等待模型显示后再导出")
+        width, height = max(1, self.winfo_width()), max(1, self.winfo_height())
+        if angles is None:
+            angles, zoom, pan = (self.yaw, self.pitch), self.zoom, self.pan
+        else:
+            zoom, pan = 1.0, (0, 0)
+        self.paint(width, height, *angles, zoom, pan)
+        pixels = c.create_string_buffer(width * height * 4)
+        self.surface.gl.glReadPixels(0, 0, width, height, 0x1908, 0x1401, pixels)
+        self.schedule()
+        return Image.frombytes("RGBA", (width, height), pixels.raw).transpose(Image.Transpose.FLIP_TOP_BOTTOM)
+
+    def destroy_surface(self, event):
+        if event.widget is self:
+            if self.job is not None:
+                self.after_cancel(self.job)
+            if self.surface is not None:
+                self.surface.close()
+                self.surface = None

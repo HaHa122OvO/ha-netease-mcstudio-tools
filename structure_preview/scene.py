@@ -1,0 +1,357 @@
+"从结构方块索引和资源包生成带材质的可见面。"
+from array import array
+from collections import defaultdict
+from dataclasses import dataclass
+from functools import lru_cache
+from itertools import product
+from math import cos, floor, radians, sin
+from pathlib import Path
+
+from PIL import Image, ImageChops
+
+from json_ui_editor.model import GAME_ROOT, safe_files
+from mod_editor.documents import _pack_roots, linked, parse_jsonc, read_source
+
+DIRECTIONS = ("east", "west", "up", "down", "south", "north")
+NORMALS = ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1))
+SHADES = (0.78, 0.78, 1.0, 0.60, 0.88, 0.88)
+CUBE = (0, 0, 0, 1, 1, 1)
+EMPTY = {"air", "cave_air", "void_air", "structure_void", "light_block", "barrier"}
+COLORS = ("white", "orange", "magenta", "light_blue", "yellow", "lime", "pink", "gray", "light_gray",
+          "cyan", "purple", "blue", "brown", "green", "red", "black")
+MAX_FACES = 650_000
+
+
+def json_file(path):
+    if linked(path) or not path.is_file():
+        return {}
+    try:
+        value, _ = parse_jsonc(read_source(path))
+    except (OSError, ValueError, RecursionError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+@lru_cache(maxsize=12)
+def atlas(pack):
+    table = json_file(pack / "textures" / "terrain_texture.json").get("texture_data")
+    blocks = json_file(pack / "blocks.json")
+    return table if isinstance(table, dict) else {}, blocks
+
+
+def texture_name(item, index=0):
+    if isinstance(item, dict):
+        return texture_name(item.get("textures", item.get("path")), index)
+    if isinstance(item, list) and item:
+        return texture_name(item[min(max(0, index), len(item) - 1)])
+    return item if isinstance(item, str) else ""
+
+
+@lru_cache(maxsize=384)
+def load_tile(path, tint):
+    with Image.open(path) as loaded:
+        if loaded.width * loaded.height > 4_194_304:
+            raise ValueError("方块材质贴图过大")
+        image = loaded.convert("RGBA")
+    if path.stem.startswith(("water_", "lava_", "fire_")) and image.height > image.width:
+        image = image.crop((0, 0, image.width, image.width))
+    image.thumbnail((128, 128), Image.Resampling.NEAREST)
+    if tint:
+        shaded = ImageChops.multiply(image.convert("RGB"), Image.new("RGB", image.size, tint))
+        shaded.putalpha(image.getchannel("A"))
+        image = shaded
+    return image
+
+
+class Materials:
+    def __init__(self, resource_packs, behavior_packs):
+        self.packs = tuple(dict.fromkeys((*resource_packs, GAME_ROOT / "vanilla_netease", GAME_ROOT / "vanilla",
+                                          GAME_ROOT / "vanilla_base")))
+        self.atlas = {pack: atlas(pack) for pack in self.packs}
+        self.custom = {}
+        for pack in (*resource_packs, *behavior_packs):
+            files = (*safe_files(pack / "blocks", {".json"}), *safe_files(pack / "netease_blocks", {".json"}))
+            for path in files:
+                block = json_file(path).get("minecraft:block")
+                if isinstance(block, dict):
+                    desc, comps = block.get("description", {}), block.get("components", {})
+                    if isinstance(desc, dict) and isinstance(comps, dict) and isinstance(desc.get("identifier"), str):
+                        materials = comps.get("minecraft:material_instances", {})
+                        if isinstance(materials, dict):
+                            self.custom[desc["identifier"]] = materials
+        self.images = {}
+        self.labels = {}
+        self.missing = set()
+        self.resolve = lru_cache(maxsize=4000)(self.resolve)
+        self.texture_path = lru_cache(maxsize=2048)(self.texture_path)
+
+    def block_faces(self, block):
+        namespace, _, name = block.name.partition(":")
+        ids = (block.name, name) if namespace == "minecraft" else (block.name,)
+        custom = self.custom.get(block.name)
+        anchors = next((row.get("textures") for _, table in self.atlas.values()
+                        for key in ids if isinstance(row := table.get(key), dict) and row.get("textures")), None)
+        state_color = block.states.get("color", "")
+        state_color = "light_gray" if state_color == "silver" else state_color
+        index = COLORS.index(state_color) if state_color in COLORS else 0
+        if anchors is None and namespace == "minecraft":
+            if name == "grass_block":
+                anchors = {"up": "grass_top", "down": "grass_bottom", "side": "grass_side"}
+            elif name.endswith(("_wool", "_concrete", "_carpet", "_stained_glass")):
+                suffix = next(suffix for suffix in ("stained_glass", "concrete", "carpet", "wool") if name.endswith(suffix))
+                color = name.removesuffix("_" + suffix)
+                group = "wool" if suffix == "carpet" else suffix
+                if color in COLORS:
+                    anchors, index = group, COLORS.index(color)
+        faces = []
+        for side in DIRECTIONS:
+            texture_side = side
+            if isinstance(block.states.get("pillar_axis"), str):
+                axis = {"x": ("east", "west"), "z": ("north", "south"), "y": ("up", "down")}
+                if side in axis.get(block.states["pillar_axis"], ()) and side not in axis["y"]:
+                    texture_side = "up"
+                elif block.states["pillar_axis"] in ("x", "z") and side in axis["y"]:
+                    texture_side = "side"
+            if custom:
+                setting = custom.get(texture_side, custom.get("*", {}))
+                key = setting.get("texture") if isinstance(setting, dict) else None
+            elif isinstance(anchors, dict):
+                key = anchors.get(texture_side, anchors.get("side", anchors.get("*")))
+            else:
+                key = anchors
+            tint = (118, 166, 72) if "leaves" in name else (139, 190, 91) if key == "grass_top" else None
+            key = texture_name(key, index)
+            candidates = (key, block.name, name, f"textures/blocks/{name}")
+            if name.endswith(("_stairs", "_slab", "_fence", "_wall")):
+                stem = name.rsplit("_", 1)[0]
+                candidates += (stem, f"wood_{stem}", f"planks_{stem}")
+            faces.append(self.resolve(candidates, index, tint, block.name))
+        return faces
+
+    def resolve(self, keys, index, tint, block_id):
+        for key in keys:
+            if not isinstance(key, str) or not key:
+                continue
+            choices = []
+            if key.startswith("textures/"):
+                choices.append(key)
+            for table, _ in self.atlas.values():
+                if value := texture_name(table.get(key), index):
+                    choices.append(value)
+            for value in choices:
+                path = self.texture_path(value)
+                if path is None:
+                    continue
+                material = (path.as_posix(), tint)
+                if material not in self.images:
+                    try:
+                        self.images[material] = load_tile(path, tint)
+                    except (OSError, ValueError, Image.DecompressionBombError):
+                        continue
+                    self.labels[material] = path.relative_to(next(pack for pack in self.packs if path.is_relative_to(pack))).as_posix()
+                return material
+        self.missing.add(block_id)
+        return None
+
+    def texture_path(self, name):
+        relative = Path(name.replace("\\", "/"))
+        if relative.is_absolute() or ".." in relative.parts or ":" in name:
+            return None
+        if relative.parts and relative.parts[0] != "textures":
+            relative = Path("textures") / relative
+        extensions = ("",) if relative.suffix else (".png", ".tga", ".jpg", ".jpeg")
+        for pack in self.packs:
+            for extension in extensions:
+                path = pack / (str(relative) + extension)
+                if path.is_file() and not linked(path) and path.resolve().is_relative_to(pack):
+                    return path
+        return None
+
+
+def shape(block):
+    name = block.name.partition(":")[2]
+    states = block.states
+    if name in EMPTY:
+        return ()
+    if name.endswith("_double_slab") or name.startswith("double_"):
+        return (CUBE,)
+    if name.endswith("_slab") or name in ("stone_slab", "wooden_slab"):
+        upper = states.get("minecraft:vertical_half") == "top" or states.get("top_slot_bit", 0)
+        return ((0, 0.5 if upper else 0, 0, 1, 1 if upper else 0.5, 1),)
+    if name.endswith("_stairs"):
+        direction = states.get("weirdo_direction", 0)
+        direction = direction if type(direction) is int else 0
+        upper = states.get("upside_down_bit", 0)
+        low, high = (0, 0.5) if upper else (0.5, 1)
+        half = ((0.5, 0, 1, 1), (0, 0, 0.5, 1), (0, 0.5, 1, 1), (0, 0, 1, 0.5))[direction % 4]
+        x, z, xx, zz = half
+        return ((0, 0.5 if upper else 0, 0, 1, 1 if upper else 0.5, 1), (x, low, z, xx, high, zz))
+    if name.endswith("_carpet"):
+        return ((0, 0, 0, 1, 0.0625, 1),)
+    if name in ("lantern", "soul_lantern", "torch", "soul_torch", "redstone_torch", "lightning_rod", "skull"):
+        width, height = (0.38, 0.55) if "lantern" in name or name == "skull" else (0.16, 0.65)
+        base = 1 - height if states.get("hanging") else 0
+        low, high = (1 - width) / 2, (1 + width) / 2
+        return ((low, base, low, high, base + height, high),)
+    if name.endswith("_button"):
+        return ((0.31, 0, 0.37, 0.69, 0.125, 0.63),)
+    if name == "redstone_wire":
+        return ((0.08, 0.005, 0.08, 0.92, 0.017, 0.92),)
+    if name.endswith("_wall") or name == "border_block":
+        stem = (0.31, 0, 0.31, 0.69, 1, 0.69)
+        arms = {"north": (0.34, 0, 0, 0.66, 0.86, 0.5), "south": (0.34, 0, 0.5, 0.66, 0.86, 1),
+                "east": (0.5, 0, 0.34, 1, 0.86, 0.66), "west": (0, 0, 0.34, 0.5, 0.86, 0.66)}
+        return (stem, *(box for side, box in arms.items() if states.get(f"wall_connection_type_{side}", "none") != "none"))
+    if name.endswith("_pane"):
+        return ((0.44, 0, 0, 0.56, 1, 1), (0, 0, 0.44, 1, 1, 0.56))
+    if name == "ladder" or name.endswith("_wall_sign") or name == "wall_sign":
+        return ((0.05, 0.02, 0.02, 0.95, 0.98, 0.10),)
+    return (CUBE,)
+
+
+def face_vertices(box, side):
+    x, y, z, xx, yy, zz = box
+    return (
+        ((xx, y, z), (xx, yy, z), (xx, yy, zz), (xx, y, zz)),
+        ((x, y, zz), (x, yy, zz), (x, yy, z), (x, y, z)),
+        ((x, yy, z), (x, yy, zz), (xx, yy, zz), (xx, yy, z)),
+        ((x, y, zz), (x, y, z), (xx, y, z), (xx, y, zz)),
+        ((xx, y, zz), (xx, yy, zz), (x, yy, zz), (x, y, zz)),
+        ((x, y, z), (x, yy, z), (xx, yy, z), (xx, y, z)),
+    )[side]
+
+
+def uv_of(point, side):
+    x, y, z = point
+    return ((z, 1-y), (1-z, 1-y), (x, z), (x, 1-z), (1-x, 1-y), (x, 1-y))[side]
+
+
+@dataclass
+class Scene:
+    structure: object
+    batches: dict
+    materials: Materials
+    palette_materials: list
+    bounds: tuple
+    count: int
+    indices: array
+    opaque: tuple
+
+
+def create_scene(structure, project_folder):
+    packs = tuple(_pack_roots(project_folder))
+    materials = Materials([path for path, side in packs if side == "resource_packs"],
+                          [path for path, side in packs if side == "behavior_packs"])
+    boxes = [shape(item) for item in structure.palette]
+    faces = [materials.block_faces(item) if boxes[i] else () for i, item in enumerate(structure.palette)]
+    opaque = [geometry == (CUBE,) and not any(word in block.name for word in (
+        "glass", "leaves", "ice", "water", "slime", "honey"))
+        for block, geometry in zip(structure.palette, boxes)]
+    ids = array("i", structure.primary)
+    count = 0
+    minimum, maximum = list(structure.size), [0, 0, 0]
+    batches = defaultdict(lambda: array("f"))
+    for i, index in enumerate(ids):
+        if index < 0 or not boxes[index]:
+            alternate = structure.secondary[i] if structure.secondary else -1
+            ids[i] = alternate if alternate >= 0 and boxes[alternate] else -1
+    face_count = 0
+    for i, index in enumerate(ids):
+        if index < 0:
+            continue
+        position = structure.coordinate(i)
+        count += 1
+        for axis, coord in enumerate(position):
+            minimum[axis] = min(minimum[axis], coord)
+            maximum[axis] = max(maximum[axis], coord + 1)
+        for side, normal in enumerate(NORMALS):
+            neighbor = structure.index(tuple(a + b for a, b in zip(position, normal)))
+            adjacent = ids[neighbor] if neighbor >= 0 else -1
+            if adjacent >= 0 and boxes[index] == (CUBE,) and (opaque[adjacent] or index == adjacent):
+                continue
+            group = batches[(faces[index][side], side)]
+            for box in boxes[index]:
+                for vertex in face_vertices(box, side):
+                    u, v = uv_of(vertex, side)
+                    group.extend((u, v, *(coord + local for coord, local in zip(position, vertex))))
+                face_count += 1
+            if face_count > MAX_FACES:
+                raise ValueError("结构可见面超过预览上限，请分段查看")
+    if not count:
+        raise ValueError("结构内没有可预览的方块")
+    return Scene(structure, dict(batches), materials, faces, (tuple(minimum), tuple(maximum)), count, ids, tuple(opaque))
+
+
+def section_faces(scene, axis, coordinate):
+    "为切层边界补上原先被相邻方块挡住的纹理。"
+    structure = scene.structure
+    if not 0 < coordinate < structure.size[axis]:
+        return {}
+    side = (0, 2, 4)[axis]
+    ranges = [(coordinate - 1,) if i == axis else range(n) for i, n in enumerate(structure.size)]
+    batches = defaultdict(lambda: array("f"))
+    for position in product(*ranges):
+        current = scene.indices[structure.index(position)]
+        if current < 0 or shape(structure.palette[current]) != (CUBE,):
+            continue
+        adjacent = tuple(value + (i == axis) for i, value in enumerate(position))
+        neighbor = scene.indices[structure.index(adjacent)]
+        if neighbor < 0 or not (scene.opaque[neighbor] or current == neighbor):
+            continue
+        batch = batches[(scene.palette_materials[current][side], side)]
+        for point in face_vertices(CUBE, side):
+            batch.extend((*uv_of(point, side), *(a + b for a, b in zip(position, point))))
+    return dict(batches)
+
+
+def dot(a, b):
+    return sum(x*y for x, y in zip(a, b))
+
+
+def camera_axes(yaw, pitch):
+    yaw, pitch = radians(yaw), radians(pitch)
+    right = cos(yaw), 0.0, -sin(yaw)
+    up = -sin(yaw)*sin(pitch), cos(pitch), -cos(yaw)*sin(pitch)
+    toward = sin(yaw)*cos(pitch), sin(pitch), cos(yaw)*cos(pitch)
+    return right, up, toward
+
+
+def ray_interval(origin, direction, minimum, maximum):
+    lo, hi = -float("inf"), float("inf")
+    for start, ray, low, high in zip(origin, direction, minimum, maximum):
+        if abs(ray) < 1e-9:
+            if not low <= start < high:
+                return None
+            continue
+        near, far = sorted(((low - start)/ray, (high - start)/ray))
+        lo, hi = max(lo, near), min(hi, far)
+    return (lo, hi) if lo < hi else None
+
+
+def pick_block(structure, origin, direction, section=None):
+    upper = list(structure.size)
+    if section is not None:
+        axis, coordinate = section
+        upper[axis] = min(upper[axis], coordinate)
+    hit = ray_interval(origin, direction, (0, 0, 0), upper)
+    if hit is None:
+        return None
+    near, far = hit
+    start = max(near, 0) + 1e-7
+    cell = [floor(a + b * start) for a, b in zip(origin, direction)]
+    plus = [1 if part > 0 else -1 for part in direction]
+    delta = [abs(1 / part) if abs(part) > 1e-9 else float("inf") for part in direction]
+    limits = [(coord + int(step > 0) - start_pos) / ray if abs(ray) > 1e-9 else float("inf")
+              for coord, step, start_pos, ray in zip(cell, plus, origin, direction)]
+    while start < far - 1e-8 and structure.index(cell) >= 0:
+        if block := structure.block_at(cell):
+            for box in shape(block):
+                interval = ray_interval(origin, direction, tuple(cell[i] + box[i] for i in range(3)),
+                                        tuple(cell[i] + box[i+3] for i in range(3)))
+                if interval is not None and interval[1] > max(near, 0):
+                    return tuple(cell), block
+        axis = min(range(3), key=limits.__getitem__)
+        start = limits[axis]
+        cell[axis] += plus[axis]
+        limits[axis] += delta[axis]
+    return None
