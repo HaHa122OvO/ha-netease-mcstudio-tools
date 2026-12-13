@@ -1,38 +1,57 @@
 # 哈哈开发菜单
 
-面向网易 Minecraft Studio 的 Windows 本地开发工具。适用于管理本机作品、编辑附加包资源、预览 JSON UI 和结构文件，以及查看测试日志。
+面向网易 Minecraft Studio 的 Windows 本地开发工具。可以集中管理地图和附加包，编辑模组配置，实时预览 JSON UI 和 `.mcstructure` 结构，并查看本地游戏测试日志。
 
-## 功能
+## 下载与运行
 
-- 自动识别本地作品账号，浏览地图和附加包。
-- 编辑模组配置、JSON UI、Python 源码和基岩版结构。可以选中结构中的方块，读写该坐标的方块实体数据。
-- 导出作品、启动本地测试、查看游戏日志和使用本地调试功能。
-- 使用本机 MCP 查询作品、读写游戏文件和操作已启动的测试会话。连接信息可在开发工具页面复制。
+1. 打开 [GitHub Releases](https://github.com/HaHa122OvO/ha-netease-mcstudio-tools/releases)，在对应版本的 **Assets** 中下载公开版 Windows EXE。
+2. 双击运行，进入「作品库」。如果没有自动找到作品，手动选择 `MCStudioDownload` 下载目录。有多个账号时，可在作品库切换。
+3. 从作品的菜单进入「编辑模组」或「启动游戏测试」。模组编辑区可切换到「JSON UI」和「结构预览」。
 
-## 运行与构建
+## 界面实拍
 
-使用 Windows 和 Python 3.13。从源码根目录执行下面的 PowerShell 命令。
+以下截图均为公开版 Windows 程序运行时的画面，工程数据来自演示附加包。
 
- ~~~powershell
+### 作品库
+
+浏览本机地图和附加包，通过作品菜单进入编辑、导出或游戏测试。
+
+![公开版作品库，显示三个演示附加包](screenshots/work-library.png)
+
+### JSON UI 编辑
+
+查看界面文件和控件树，实时预览界面。可以在属性检查器编辑控件，或直接调整 JSON 源码。
+
+![JSON UI 编辑器，显示示例菜单、控件树和属性检查器](screenshots/json-ui-editor.png)
+
+### 结构预览
+
+预览行为包中的 `.mcstructure` 文件，支持旋转、缩放、剖切和三视图导出。选中方块可查看 ID、坐标和材质。包含方块实体数据时，可查看和编辑对应的 NBT。
+
+![结构预览，显示示例建筑及右侧选中方块信息](screenshots/structure-preview.png)
+
+## 本地测试与 MCP
+
+- **游戏测试**使用本机安装的网易 Minecraft Studio 和游戏开发端。可以在「游戏日志」查看测试输出。
+- **本机 MCP**在「开发工具」中启用，再点「复制 MCP 连接配置」。MCP 客户端可查询作品和读写受支持的游戏文件。
+- **执行 Python**可以运行本地脚本并查看输出。性能监测的 Tracy 采样需要本机的 `tracy-capture.exe` 和 `tracy-csvexport.exe`，可把所在目录加入 PATH，或设置 `MCSTUDIO_TRACY_DIR`。 [Tracy Profiler 0.11.1](https://github.com/wolfpld/tracy/releases/tag/v0.11.1)
+
+## 从源码运行与构建
+
+在 Windows 安装 Python 3.13。从仓库根目录在 PowerShell 执行以下命令。
+
+~~~powershell
 py -3.13 -m venv .venv
 & .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 & .\.venv\Scripts\python.exe cleaner_gui.py
 & .\.venv\Scripts\python.exe build_windows.py --output dist
- ~~~
+~~~
 
-单文件程序位于指定的输出目录。程序使用随源码提供的图标、界面贴图和点击音效。
-
-## 本机组件
-
-- 游戏测试与原版资源预览会使用本机安装的 Minecraft Studio 和对应的开发端。
-- Tracy 函数采样需要本机的 tracy-capture.exe 与 tracy-csvexport.exe。可把两者所在目录加入 PATH，或设置 MCSTUDIO_TRACY_DIR。 [Tracy Profiler 0.11.1](https://github.com/wolfpld/tracy/releases/tag/v0.11.1)
-- 开发者平台联动使用程序旁的 mcdev_income 配套组件。这个组件需要单独安装。
+构建生成的 EXE 位于 `dist`。原版资源预览会使用本机的游戏资源。开发者平台联动需要单独安装 `mcdev_income` 配套组件，并放在程序旁边。
 
 ## 第三方材料
 
-测试用 level.dat 来自 MCStudioHelper，随附原许可说明。 [MCStudioHelper 测试世界资源](https://github.com/TartaricAcid/MCStudioHelper/blob/main/src/main/resources/data/level.dat)
-
-其他第三方引用说明见 docs/third_party。
+测试用的 `level.dat` 来自 MCStudioHelper，原许可随文件提供。其他许可见 [third_party](third_party)。 [MCStudioHelper 测试世界资源](https://github.com/TartaricAcid/MCStudioHelper/blob/main/src/main/resources/data/level.dat)
 
 ## 贡献者
 
