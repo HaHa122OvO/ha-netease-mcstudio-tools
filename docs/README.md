@@ -34,3 +34,7 @@ py -3.13 -m venv .venv
 
 其他第三方引用说明见 docs/third_party。
 
+## 贡献者
+
+- HaHa122OvO 发起并维护项目。
+- OpenAI Codex 协助整理公开版源码、构建脚本和打包验证。
