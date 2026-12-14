@@ -14,13 +14,15 @@
 
 ### 作品库
 
-浏览本机地图和附加包，通过作品菜单进入编辑、导出或游戏测试。
+浏览本机地图和附加包，通过作品菜单进入编辑、导出或游戏测试。行为包已有嵌套 Git 仓库时，作品菜单会隐藏初始化入口。
+
+实体、物品、方块和状态效果的列表支持显示和搜索中文名称。行为包缺少 Python 包入口时，作品右键菜单可补全带 UTF-8 声明的 `__init__.py`。
 
 ![公开版作品库，显示三个演示附加包](screenshots/work-library.png)
 
 ### JSON UI 编辑
 
-查看界面文件和控件树，实时预览界面。可以在属性检查器编辑控件，或直接调整 JSON 源码。
+查看界面文件和控件树，实时预览界面。可以在属性检查器编辑控件，或直接调整 JSON 源码。图片控件支持去色、裁剪、UV、旋转、平铺和两种九宫格设置。注册清单可在模组配置的「界面配置」查看，也可用「注册界面」写入。
 
 ![JSON UI 编辑器，显示示例菜单、控件树和属性检查器](screenshots/json-ui-editor.png)
 
@@ -32,8 +34,8 @@
 
 ## 本地测试与 MCP
 
-- **游戏测试**使用本机安装的网易 Minecraft Studio 和游戏开发端。可以在「游戏日志」查看测试输出。
-- **本机 MCP**在「开发工具」中启用，再点「复制 MCP 连接配置」。MCP 客户端可查询作品和读写受支持的游戏文件。
+- **游戏测试**使用本机安装的网易 Minecraft Studio 和游戏开发端。可以在「游戏日志」查看测试输出。退出当前存档后，可通过「加入游戏」选择同一游戏数据目录下的其他存档。
+- **本机 MCP**在「开发工具」中启用，再点「复制 MCP 连接配置」。MCP 客户端可查询作品和读写受支持的游戏文件。补全 Python 包使用 `complete_python_packages`，传入作品 ID，加上 `preview: true` 可预览。
 - **执行 Python**可以运行本地脚本并查看输出。性能监测的 Tracy 采样需要本机的 `tracy-capture.exe` 和 `tracy-csvexport.exe`，可把所在目录加入 PATH，或设置 `MCSTUDIO_TRACY_DIR`。 [Tracy Profiler 0.11.1](https://github.com/wolfpld/tracy/releases/tag/v0.11.1)
 
 ## 从源码运行与构建
@@ -46,6 +48,8 @@ py -3.13 -m venv .venv
 & .\.venv\Scripts\python.exe cleaner_gui.py
 & .\.venv\Scripts\python.exe build_windows.py --output dist
 ~~~
+
+命令行可用 `python menu_cli.py complete-python-packages <作品ID> --preview` 列出缺失的包入口。去掉 `--preview` 即可补全。
 
 构建生成的 EXE 位于 `dist`。原版资源预览会使用本机的游戏资源。开发者平台联动需要单独安装 `mcdev_income` 配套组件，并放在程序旁边。
 

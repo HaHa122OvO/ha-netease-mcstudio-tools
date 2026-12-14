@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from PIL import Image, ImageTk
 import tkinter as tk
-from tkinter import ttk
+from tkinter import font, ttk
 
 from bedrock_ui.collections import ScrollList
 from bedrock_ui.dialogs import CenteredDialog, ask_text, colorchooser, messagebox
@@ -242,6 +242,18 @@ class ModEditor(tk.Frame):
         listing = ScrollList(browser, (("标识或文件名", 135), ("来源", 81)), height=10)
         listing.pack(side="right", fill="both", expand=True)
         self.file_table = listing.table
+        self.file_font = font.Font(root=self, font=ttk.Style(self).lookup("Treeview", "font") or "TkDefaultFont")
+        horizontal = ttk.Scrollbar(listing, orient="horizontal", command=self.file_table.xview)
+        horizontal.grid(row=1, column=0, sticky="ew")
+
+        def scroll(first, last):
+            horizontal.set(first, last)
+            if float(first) == 0 and float(last) == 1:
+                horizontal.grid_remove()
+            else:
+                horizontal.grid()
+
+        self.file_table.configure(xscrollcommand=scroll)
         self.file_table.column("标识或文件名", minwidth=50, stretch=True)
         self.file_table.column("来源", stretch=False, minwidth=59, width=73)
         self.file_table.bind("<Configure>", self.fit_file_columns, add="+")
@@ -570,21 +582,31 @@ class ModEditor(tk.Frame):
         kind = self.category
         self.file_table.delete(*self.file_table.get_children())
         self.visible.clear()
+        name_width = 50
         for record in self.files:
             if kind != "全部" and record.kind != kind:
                 continue
             records = self.records_for(record)
-            if record != records[0] or not any(
+            if record != records[0]:
+                continue
+            name = self.assets.localized_name(records)
+            if query not in name.casefold() and not any(
                     query in f"{item.identifier} {item.relative} {item.pack.name}".casefold() for item in records):
                 continue
+            label = record.identifier
+            if name and name != label:
+                label = f"{label} ({name})"
+                name_width = max(name_width, self.file_font.measure(label) + 12)
             source = f"{len(records)} 份文件" if record.kind == "书本" and len(records) > 1 else " / ".join(
                 dict.fromkeys(item.role for item in records))
-            row = self.file_table.insert("", "end", values=(record.identifier, source),
+            row = self.file_table.insert("", "end", values=(label, source),
                                          tags=("error",) if any(item.error for item in records) else ())
             self.visible[row] = record
             if self.record is not None and any(
                     (item.path, item.entry) == (self.record.path, self.record.entry) for item in records):
                 self.file_table.selection_set(row)
+        self.file_table.column("标识或文件名", minwidth=name_width)
+        self.file_table.xview_moveto(0)
 
     def open_selected(self, event=None):
         rows = self.file_table.selection()

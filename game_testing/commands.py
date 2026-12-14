@@ -30,8 +30,9 @@ def game_tool(name, description, fields, required=(), read_only=False):
 
 
 EXTRA_GAME_TOOLS = (
-    game_tool("start_local_game", "让已退出存档的本地测试客户端重新加入同一测试存档，保留当前游戏进程", {}),
-    game_tool("quit_local_game", "退出当前测试存档并返回游戏界面，保留当前游戏进程", {}),
+    game_tool("start_local_game", "让已退出存档的本地测试客户端加入本地存档，保留当前游戏进程",
+              {"level_id": {"type": "string", "description": "存档文件夹 ID，省略时加入原测试存档"}}),
+    game_tool("quit_local_game", "退出当前存档并返回游戏界面，保留当前游戏进程", {}),
     game_tool(UI_RELOAD, "同步本地测试副本的 UI JSON，重载后恢复模组界面，并报告恢复结果", {}),
     *(game_tool(action, f"同步资源包后在本地测试客户端{label}", {}) for action, label in RENDER_RELOADS.items()),
     game_tool("execute_game_python_file", "在本地测试游戏里执行菜单所在机器上的 Python 2.7 文件，支持源码编码声明，最大 128 KiB",
@@ -110,6 +111,8 @@ def run_game_test_action(session, name, args, *, closing=False):
         action = "reload" if name == "hot_reload_game_python" else "restart"
     elif name in WORLD_ACTIONS:
         side, action = WORLD_SIDE, name
+        if name == "start_local_game" and "level_id" in args:
+            options["level_id"] = args["level_id"]
     elif name in RENDER_RELOADS:
         action = name
     else:

@@ -26,11 +26,12 @@ from fissix.pgen2.tokenize import TokenError
 
 from PIL import Image, ImageOps, ImageTk
 from work_library.addon_config import AddonConfigDialog
-from work_library.map_pack_import import ImportWindow, discover_packs, linked, skipped_entries
+from work_library.map_pack_import import ImportWindow, discover_packs, linked, project_pack_roots, skipped_entries
 from bedrock_ui.dialogs import CenteredDialog, filedialog, messagebox, simpledialog
 from game_testing.launcher import GameTestDialog, find_game_versions
 from work_library.recycle_project import recycle_project
 from work_library.export_source import strip_python_source
+from work_library.python_packages import complete_python_packages
 from bedrock_ui.navigation import PageNavigation, SearchField
 from bedrock_ui.skin import PixelMenu, icon_tooltip, skin_for, texture_frame
 from bedrock_ui.widgets import button as menu_button, dropdown, progress, toggle
@@ -274,7 +275,18 @@ def duplicate_project(project, workspace, existing_names):
 
 
 def has_git_repository(folder):
-    return any((path / ".git").exists() for path in (folder, *folder.parents))
+    folder = folder.resolve()
+    for path in (folder, *folder.parents):
+        marker = path / ".git"
+        if marker.exists() or linked(marker):
+            return True
+    for pack, _side in project_pack_roots(folder):
+        for directory, children, files in os.walk(pack):
+            if any(name.casefold() == ".git" for name in (*children, *files)):
+                return True
+            children[:] = [name for name in children if not name.startswith(".")
+                           and name != "__pycache__" and not linked(Path(directory) / name)]
+    return False
 
 
 def initialize_git(folder):
@@ -842,6 +854,12 @@ class ProjectLibrary:
         menu = PixelMenu(self.window)
         menu.add_command(label="编辑模组…", command=lambda: self.open_mod_editor(project))
         menu.add_command(label="启动游戏测试…", command=lambda: self.open_game_test(project))
+        try:
+            missing = complete_python_packages(project.folder, preview=True)["missing"]
+        except (OSError, ValueError):
+            missing = ()
+        if missing:
+            menu.add_command(label="补全 Python 包 __init__.py", command=lambda: self.complete_packages(project))
         menu.add_separator()
         if project.kind == "地图":
             menu.add_command(label="配置地图模组…", command=lambda: self.open_import(project))
@@ -913,6 +931,25 @@ class ProjectLibrary:
         self.start_project_task(project, title, f"正在复制「{project.name}」…",
                                 duplicate_project, self.finish_copy, project, self.collection_for(project), names)
 
+    def complete_packages(self, project):
+        title = "补全 Python 包 __init__.py"
+        if self.can_start_project_task(title):
+            self.start_project_task(project, title, f"正在检查「{project.name}」的 Python 软件包…",
+                                    complete_python_packages, self.finish_complete_packages, project.folder)
+
+    def finish_complete_packages(self, project, result):
+        created = len(result["created"])
+        errors = result["errors"]
+        if errors:
+            status = f"已补全 {created} 个 __init__.py，另有 {len(errors)} 处未能处理"
+            details = "\n".join(f"{path} · {error}" for path, error in list(errors.items())[:8])
+            messagebox.showwarning("补全 Python 包 __init__.py", f"{status}\n\n{details}", parent=self.window)
+        elif created:
+            status = f"已补全 {created} 个 __init__.py"
+        else:
+            status = "没有需要补全的 __init__.py"
+        self.status.set(f"「{project.name}」 · {status}")
+
     def collection_for(self, project):
         return self.location.cpp / ("Map" if project.kind == "地图" else "AddOn")
 
@@ -983,7 +1020,7 @@ class ProjectLibrary:
         except OSError as error:
             messagebox.showerror("初始化 Git", str(error), parent=self.window)
         else:
-            messagebox.showinfo("初始化 Git", "已创建本地 Git 仓库" if created else "工程已属于 Git 仓库",
+            messagebox.showinfo("初始化 Git", "已创建本地 Git 仓库" if created else "工程或其中的模组包已有 Git 仓库",
                                 parent=self.window)
 
     def open_addon_configuration(self, project):

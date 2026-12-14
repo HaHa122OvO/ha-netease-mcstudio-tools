@@ -24,6 +24,7 @@ HOT_RELOAD_SIDES = ("server", "client")
 WORLD_SIDE = "world"
 WORLD_ACTIONS = {"start_local_game": "加入游戏", "quit_local_game": "退出存档"}
 WORLD_REQUEST_WAIT = 90
+FOREIGN_WORLD = "world.foreign"
 RENDER_RELOADS = {"reload_materials": "重载材质", "reload_shaders": "重载 Shader"}
 UI_RELOAD = "reload_json_ui"
 UI_RELOAD_LABEL = "重载 JSON UI"
@@ -34,7 +35,7 @@ UI_RELOAD_PHASES = ("prepared", "restored")
 ACTION_LABELS = {"reload": "热更 Python", "restart": "重载存档", UI_RELOAD: UI_RELOAD_LABEL, **RENDER_RELOADS}
 ADDED_ACTIONS = ("execute_file", "listen_event", "unlisten_event", "list_event_listeners", "get_event_log")
 DEBUG_FILES = {f"{side}.{suffix}" for side in ("client", "server", WORLD_SIDE)
-               for suffix in ("ready", "json", "tmp", "result", "result.tmp")} | {UI_RELOAD_SIGNAL} | {
+               for suffix in ("ready", "json", "tmp", "result", "result.tmp")} | {UI_RELOAD_SIGNAL, FOREIGN_WORLD} | {
                    f"client.ui-{phase}{suffix}" for phase in UI_RELOAD_PHASES for suffix in ("", ".tmp")
                }
 
@@ -135,8 +136,44 @@ class DebugChannel:
     def environment(self):
         return dict(os.environ, **{ROOT_ENV: str(self.root), TOKEN_ENV: self.token})
 
+    def foreign_world_requested(self):
+        return not self.closed and (self.root / FOREIGN_WORLD).is_file()
+
+    def world_joined(self):
+        return self.foreign_world_requested() or self.ready("client")
+
     def ready(self, side):
-        return not self.closed and (self.root / f"{side}.ready").is_file()
+        return (not self.closed and (side == WORLD_SIDE or not self.foreign_world_requested())
+                and (self.root / f"{side}.ready").is_file())
+
+    def _save_folder(self, level_id):
+        if (not isinstance(level_id, str) or not level_id or level_id in (".", "..")
+                or level_id[-1] in " ." or any(char in '<>:"/\\|?*' or ord(char) < 32 for char in level_id)):
+            raise ValueError("存档 ID 应为 minecraftWorlds 下的文件夹名称")
+        worlds = self.world.parent
+        folder = worlds / level_id
+        level_dat = folder / "level.dat"
+        if linked(worlds) or linked(folder) or linked(level_dat) or not level_dat.is_file():
+            raise ValueError(f"找不到可用的本地存档：{level_id}")
+        return folder
+
+    def local_worlds(self):
+        saves = []
+        for folder in self.world.parent.iterdir():
+            try:
+                self._save_folder(folder.name)
+            except ValueError:
+                continue
+            title = folder / "levelname.txt"
+            name = folder.name
+            if not linked(title):
+                try:
+                    with title.open("rb") as stream:
+                        name = stream.read(4096).decode("utf-8-sig", errors="replace").strip() or name
+                except OSError:
+                    pass
+            saves.append((folder.name, " ".join(name.splitlines())))
+        return sorted(saves, key=lambda item: (item[0] != self.world.name, item[1].casefold(), item[0]))
 
     def close(self):
         with self.pending_lock:
@@ -185,12 +222,12 @@ class DebugChannel:
             if side == WORLD_SIDE:
                 if not self.ready(side):
                     raise ValueError("存档控制未连接，请先用当前版本启动并进入测试存档")
-                if "client" in self.pending:
-                    raise ValueError("客户端调试仍在处理，请稍后切换存档")
-                if self.ready("client") != (action == "quit_local_game"):
-                    raise ValueError("当前没有可退出的测试存档" if action == "quit_local_game" else "测试存档已连接")
-            elif side == "client" and WORLD_SIDE in self.pending:
-                raise ValueError("正在切换测试存档，请稍后执行客户端调试")
+                if any(end in self.pending for end in HOT_RELOAD_SIDES):
+                    raise ValueError("游戏调试仍在处理，请稍后切换存档")
+                if self.world_joined() != (action == "quit_local_game"):
+                    raise ValueError("当前没有可退出的存档" if action == "quit_local_game" else "请先退出当前存档")
+            elif WORLD_SIDE in self.pending:
+                raise ValueError("正在切换存档，请稍后执行调试操作")
             label = {"client": "客户端", "server": "服务端", WORLD_SIDE: "存档控制"}[side]
             if not self.ready(side):
                 raise ValueError(f"测试存档的{label}尚未连接")
@@ -215,6 +252,12 @@ class DebugChannel:
         return f"已复制 {copied} 个文件，移除 {removed} 个文件，更新 {lists} 份启用列表"
 
     def send(self, side, action, code="", **options):
+        if side == WORLD_SIDE and action == "start_local_game" and "level_id" in options:
+            folder = self._save_folder(options["level_id"])
+            if folder == self.world:
+                options.pop("level_id")
+            elif not self.ready(WORLD_SIDE) or (self.root / "world.ready").read_bytes().strip() != b"2":
+                raise ValueError("请重新启动一次本地测试，再选择其他存档")
         if action == "reload" and side in HOT_RELOAD_SIDES:
             return self.reload_python()
         path = self.root / f"{side}.json"

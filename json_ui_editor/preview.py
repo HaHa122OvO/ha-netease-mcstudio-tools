@@ -1,5 +1,6 @@
 "在 Tk 画布上绘制可选择和拖动的 JSON UI 控件。"
 from functools import lru_cache
+from math import ceil, cos, radians, sin
 import tkinter as tk
 
 from PIL import Image, ImageChops, ImageDraw, ImageOps, ImageTk
@@ -36,11 +37,18 @@ def texture_metadata(path, modified):
     return data if isinstance(data, dict) else {}
 
 
+SLICE_EDGES = ("nine_slice_left", "nine_slice_top", "nine_slice_right", "nine_slice_bottom")
+
+
+def legacy_nine_slice(props):
+    mode = props.get("is_new_nine_slice")
+    return mode is True or (mode is None and "nineslice_size" not in props and
+                            any(key in props for key in (*SLICE_EDGES, "nine_slice_buttom")))
+
+
 def borders(props, meta):
-    keys = ("nine_slice_left", "nine_slice_top", "nine_slice_right", "nine_slice_bottom")
-    if props.get("is_new_nine_slice") is True or ("nineslice_size" not in props and
-                                              any(key in props for key in (*keys, "nine_slice_buttom"))):
-        parts = [props.get(key, 0) for key in keys]
+    if legacy_nine_slice(props):
+        parts = [props.get(key, 0) for key in SLICE_EDGES]
         parts[-1] = props.get("nine_slice_bottom", props.get("nine_slice_buttom", 0))
     else:
         border = props.get("nineslice_size", props.get("nine_slice", meta.get("nineslice_size", 0)))
@@ -83,16 +91,15 @@ def image_region(source, props, meta, size, scale):
         if (right - left) * (bottom - top) > 4194304 or not (right > left and bottom > top):
             return None
         source = source.crop((left, top, right, bottom))
+    sampling = Image.Resampling.BILINEAR if props.get("bilinear") else NEAREST
     edges = borders(props, meta)
-    if not any(edges) and meta.get("nineslice_size") and props.get("is_new_nine_slice") is not True:
-        edges = borders({}, meta)
     if any(edges):
         src_edges = slice_edges(source.size, tuple(round(value * pixel_scale[i % 2]) for i, value in enumerate(edges)))
         scaled_size = tuple(max(1, round(source.size[i] * scale / pixel_scale[i])) for i in range(2))
         if scaled_size[0] * scaled_size[1] <= 4000000:
-            source = source.resize(scaled_size, NEAREST)
+            source = source.resize(scaled_size, sampling)
             src_edges = slice_edges(source.size, tuple(round(value * scale) for value in edges))
-        return nine_slice(source, src_edges, size)
+        return nine_slice(source, src_edges, size, sampling)
     tiled = props.get("tiled", meta.get("tiled", False))
     if tiled in (True, "x", "y", "xy"):
         factor = vector(props.get("tiled_scale"), (1, 1))
@@ -101,16 +108,41 @@ def image_region(source, props, meta, size, scale):
         w, h = size
         if tile_size[0] * tile_size[1] <= 4000000 and ((w + tile_size[0] - 1) // tile_size[0]) * (
                 (h + tile_size[1] - 1) // tile_size[1]) <= 20000:
-            tile = source.resize(tile_size, NEAREST)
+            tile = source.resize(tile_size, sampling)
             image = Image.new("RGBA", size)
             for x in range(0, w, tile.width):
                 for y in range(0, h, tile.height):
                     image.paste(tile, (x, y))
             return image
-    sampling = Image.Resampling.BILINEAR if props.get("bilinear") else NEAREST
     if props.get("keep_ratio") and props.get("fill"):
         return ImageOps.fit(source, size, method=sampling)
     return source.resize(size, sampling)
+
+
+def image_crop(size, direction, ratio):
+    if not isinstance(direction, str):
+        return None
+    width, height = size
+    x, y = round(width * ratio), round(height * ratio)
+    if direction == "center":
+        return x // 2, y // 2, width - (x + 1) // 2, height - (y + 1) // 2
+    return {"left": (x, 0, width, height), "right": (0, 0, width - x, height),
+            "up": (0, y, width, height), "down": (0, 0, width, height - y)}.get(direction)
+
+
+def rotated_image(image, x, y, pivot, angle, resample):
+    px, py = pivot
+    cx, cy = x + image.width / 2 - px, y + image.height / 2 - py
+    theta = radians(angle)
+    horizontal, vertical = cos(theta), sin(theta)
+    width = ceil(image.width * abs(horizontal) + image.height * abs(vertical))
+    height = ceil(image.width * abs(vertical) + image.height * abs(horizontal))
+    if width * height > 10000000:
+        return None
+    new_cx = px + cx * horizontal - cy * vertical
+    new_cy = py + cx * vertical + cy * horizontal
+    turned = image.rotate(-angle, resample=resample, expand=True)
+    return turned, new_cx - turned.width / 2, new_cy - turned.height / 2
 
 
 class Preview(tk.Canvas):
@@ -167,6 +199,9 @@ class Preview(tk.Canvas):
             return False
         left, top, right, bottom = bounds
         w, h = max(1, round(right - left)), max(1, round(bottom - top))
+        angle = numeric(props.get("rotate_angle")) % 360
+        px, py = vector(props.get("rotate_pivot"), (0.5, 0.5))
+        pivot = left + numeric(px, 0.5) * (right - left), top + numeric(py, 0.5) * (bottom - top)
         if w * h > 6000000:
             return False
         try:
@@ -177,7 +212,8 @@ class Preview(tk.Canvas):
                 meta = {"nineslice_size": 2}
             if path.parent.name == "ui" and path.stem in SWITCH_TEXTURES and "keep_ratio" not in props:
                 props = props | {"keep_ratio": True}
-            if props.get("keep_ratio") and not props.get("fill") and not any(borders(props, meta)):
+            if (props.get("keep_ratio") and not props.get("fill") and not any(borders(props, meta))
+                    and props.get("tiled", meta.get("tiled", False)) not in (True, "x", "y", "xy")):
                 uv_w, uv_h = vector(props.get("uv_size"), source.size)
                 u, v = vector(props.get("uv"), (0, 0))
                 uv_w = max(1, numeric(uv_w) or source.width - numeric(u))
@@ -190,15 +226,23 @@ class Preview(tk.Canvas):
                 if image is source:
                     image = image.copy()
                 image = tinted(image, props.get("color"), props["_alpha"])
-                if (direction := props.get("clip_direction")) in ("left", "right", "up", "down", "center"):
-                    ratio = max(0, min(1, numeric(props.get("clip_ratio"))))
-                    content = {"left": (left + w * ratio, top, left + w, top + h),
-                               "right": (left, top, left + w * (1 - ratio), top + h),
-                               "up": (left, top + h * ratio, left + w, top + h),
-                               "down": (left, top, left + w, top + h * (1 - ratio)),
-                               "center": (left + w * ratio / 2, top + h * ratio / 2,
-                                          left + w * (1 - ratio / 2), top + h * (1 - ratio / 2))}
-                    crop = intersects(crop, content[direction])
+                if props.get("grayscale") is True:
+                    gray = ImageOps.grayscale(image).convert("RGBA")
+                    gray.putalpha(image.getchannel("A"))
+                    image = gray
+                ratio = max(0, min(1, numeric(props.get("clip_ratio"))))
+                clipped = image_crop(image.size, props.get("clip_direction"), ratio) if ratio else None
+                if clipped is not None:
+                    if clipped[0] >= clipped[2] or clipped[1] >= clipped[3]:
+                        return True
+                    image = image.crop(clipped)
+                    left, top = left + clipped[0], top + clipped[1]
+                if angle:
+                    sampling = Image.Resampling.BILINEAR if props.get("bilinear") else NEAREST
+                    turned = rotated_image(image, left, top, pivot, angle, sampling)
+                    if turned is None:
+                        return True
+                    image, left, top = turned
                 self.draw_clipped_image(image, left, top, crop)
         except (OSError, ValueError, Image.DecompressionBombError):
             return False
@@ -237,7 +281,9 @@ class Preview(tk.Canvas):
             clip = frame.clip
             if clip:
                 clip = (*self.point(*clip[:2]), *self.point(*clip[2:]))
-            area = intersects(intersects(clip, bounds), (left, top, right, bottom))
+            area = intersects(clip, (left, top, right, bottom))
+            if frame.node.kind != "image" or numeric(frame.properties.get("rotate_angle")) % 360 == 0:
+                area = intersects(area, bounds)
             if area[0] >= area[2] or area[1] >= area[3] or frame.properties["_alpha"] <= 0:
                 continue
             self.draw_control(frame, bounds, area)
@@ -271,6 +317,8 @@ class Preview(tk.Canvas):
         if kind == "custom" and props.get("renderer") == "inventory_item_renderer":
             self.draw_item(props, bounds, area)
             return
+        if kind == "image" and "keep_ratio" not in props:
+            props = props | {"keep_ratio": True}
         if self.texture(props, bounds, area):
             return
         if kind in CONTAINERS or (kind in ("image", "custom", "grid", "selection_wheel", "scrollbar_box", "scroll_track")):

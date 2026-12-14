@@ -2,6 +2,7 @@
 from collections import defaultdict
 from pathlib import Path
 import os
+import re
 
 from .documents import linked, parse_jsonc, read_source
 from .field_metadata import ITEM_CATEGORIES
@@ -9,6 +10,10 @@ from .field_metadata import ITEM_CATEGORIES
 VANILLA_SOUNDS = Path("C:/MCStudioDownload/game/MinecraftPE_Netease/3.10.0.467018/data/resource_packs/vanilla/sounds.json")
 BLOCK_SOUNDS = {"stone": "石头", "wood": "木头", "metal": "金属", "glass": "玻璃", "grass": "草",
                 "gravel": "沙砾", "sand": "沙子", "snow": "雪", "cloth": "羊毛"}
+NAME_KEYS = {"实体": ("entity.{}.name",), "物品": ("item.{}.name",),
+             "方块": ("tile.{}.name",), "附着物": ("item.{}.name",),
+             "状态效果": ("effect.{}.name", "effect.{}", "{}")}
+CHINESE = re.compile(r"[\u3400-\u9fff\uf900-\ufaff\U00020000-\U000323af]")
 IMAGE_SUFFIXES = {".png", ".tga", ".jpg", ".jpeg"}
 
 
@@ -36,6 +41,7 @@ class ProjectAssets:
     def __init__(self, packs=(), files=()):
         self.values = defaultdict(dict)
         self.texture_files = defaultdict(dict)
+        self.chinese_names = {}
         for pack, side in packs:
             if side == "resource_packs":
                 self.collect_resource_pack(pack)
@@ -74,7 +80,40 @@ class ProjectAssets:
                     if isinstance(item, dict) and isinstance(item.get("name"), str):
                         self.values["物品分类"][item["name"]] = str(item.get("labelText") or item["name"])
 
+
+    def localized_name(self, records):
+        record = records[0]
+        formats = NAME_KEYS.get(record.kind)
+        if not formats:
+            return ""
+        explicit = tuple(item.display_name for item in records if item.display_name)
+        for name in explicit:
+            if CHINESE.search(name):
+                return name
+        keys = (*explicit, *(pattern.format(record.identifier) for pattern in formats))
+        resource_packs = dict.fromkeys(item.pack for item in records if item.pack in self.chinese_names)
+        for pack in (*resource_packs, *(pack for pack in self.chinese_names if pack not in resource_packs)):
+            names = self.chinese_names[pack]
+            for key in keys:
+                if key in names:
+                    return names[key]
+        return ""
+
     def collect_resource_pack(self, pack):
+        lang = pack / "texts" / "zh_CN.lang"
+        if not linked(lang.parent) and not linked(lang):
+            try:
+                names = {}
+                for line in read_source(lang).splitlines():
+                    if line.lstrip().startswith("#"):
+                        continue
+                    key, separator, value = line.partition("=")
+                    value = value.partition("\t#")[0].strip()
+                    if separator and CHINESE.search(value):
+                        names[key.strip()] = value
+                self.chinese_names[pack] = names
+            except (OSError, ValueError):
+                pass
         for path in walk_files(pack / "sounds"):
             if path.suffix.lower() in (".ogg", ".wav", ".fsb", ".mp3"):
                 relative = path.relative_to(pack)

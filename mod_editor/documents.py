@@ -8,7 +8,7 @@ import re
 from tempfile import NamedTemporaryFile
 from tokenize import detect_encoding
 
-from work_library.map_pack_import import linked, read_pack
+from work_library.map_pack_import import linked, project_pack_roots as _pack_roots
 from .field_metadata import COMMAND_ARGS
 
 TYPES = {
@@ -23,6 +23,8 @@ TYPES = {
     "sounds": "声音", "sounds.json": "声音", "particles": "粒子", "customachievements": "成就", "netease_enchants": "附魔",
 }
 PYTHON = "Python 脚本"
+UI_DEFINITION_STEMS = {"_ui_defs", "ui_defs"}
+UI_CONFIG_STEMS = UI_DEFINITION_STEMS | {"_global_variables"}
 TEXT_KINDS = {".mcfunction": "函数", ".lang": "语言文件", ".molang": "Molang 脚本",
               ".vsh": "着色器", ".fsh": "着色器", ".glsl": "着色器", ".hlsl": "着色器"}
 CATEGORIES = (*dict.fromkeys(TYPES.values()), "界面配置", PYTHON, "其他 JSON")
@@ -82,6 +84,7 @@ class Configuration:
     identifier: str
     error: str = ""
     entry: tuple = ()
+    display_name: str = ""
 
     @property
     def relative(self):
@@ -264,19 +267,6 @@ def new_configuration(project, pack, kind, name, side=BEHAVIOR):
     return Configuration(path, pack, project, kind, role, name), source
 
 
-def _pack_roots(project):
-    roots = [project]
-    for folder in (project, project / "behavior_packs", project / "resource_packs"):
-        if folder.is_dir() and not linked(folder):
-            roots.extend(path for path in sorted(folder.iterdir())
-                         if path.is_dir() and not path.name.startswith(".") and not linked(path))
-    for path in dict.fromkeys(roots):
-        try:
-            yield path, read_pack(path).kind
-        except (KeyError, OSError, ValueError, TypeError):
-            continue
-
-
 def config_role(relative, kind, side):
     folder = relative.parts[0].lower()
     if kind == "书本":
@@ -290,7 +280,7 @@ def config_role(relative, kind, side):
 
 def json_category(relative):
     kind = TYPES.get(relative.parts[0].lower(), "其他 JSON")
-    if kind == "界面" and relative.name.lower() in ("_ui_defs.json", "_global_variables.json"):
+    if kind == "界面" and relative.stem.casefold() in UI_CONFIG_STEMS:
         return "界面配置"
     return kind
 
@@ -311,6 +301,21 @@ def identifier(data, fallback):
                 entry = entries[0]
                 return str(entry.get("labelText") or entry.get("name") or fallback)
     return fallback
+
+
+def config_display_name(data, kind):
+    if not isinstance(data, dict):
+        return ""
+    for key in BODY_KEYS.get(kind, ()):
+        body = data.get(key)
+        components = body.get("components") if isinstance(body, dict) else None
+        if isinstance(components, dict):
+            name = components.get("minecraft:display_name")
+            if isinstance(name, dict):
+                name = name.get("value")
+            if isinstance(name, str) and name.strip():
+                return name.strip()
+    return ""
 
 
 def read_bytes(path):
@@ -348,10 +353,11 @@ def scan_project(project, collect):
                 relative = path.relative_to(pack)
                 kind = json_category(relative)
                 role = config_role(relative, kind, side)
-                title, error = path.stem, ""
+                title, error, display_name = path.stem, "", ""
                 try:
                     data, _ = parse_jsonc(read_source(path))
                     title = identifier(data, title)
+                    display_name = config_display_name(data, kind)
                     if role == "书本封面" and len(relative.parts) >= 3:
                         name = data.get("editor_identifier") if isinstance(data, dict) else None
                         title = name if isinstance(name, str) and name else relative.parts[1]
@@ -362,7 +368,7 @@ def scan_project(project, collect):
                                      if IDENTIFIER.fullmatch(key) and isinstance(value, dict))
                 except (OSError, ValueError, RecursionError) as failure:
                     error = str(failure)
-                files.append(Configuration(path, pack, project, kind, role, title, error))
+                files.append(Configuration(path, pack, project, kind, role, title, error, display_name=display_name))
     return packs, tuple(sorted(files, key=lambda item: (item.identifier.casefold(), item.relative.casefold())))
 
 

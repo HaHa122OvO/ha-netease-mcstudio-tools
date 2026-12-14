@@ -11,6 +11,7 @@ from game_testing.options import WORLD_OPTIONS_SCHEMA
 from game_testing.commands import EXTRA_GAME_TOOLS, GAME_TEST_ACTIONS
 from performance.commands import PERFORMANCE_ACTIONS, PERFORMANCE_TOOLS
 from desktop_tools.python_test import execute_local_python
+from work_library.python_packages import complete_python_packages
 from desktop_tools.project_files import list_project_file_categories, list_project_files, project_text, write_project_text
 
 PORT = 8765
@@ -18,6 +19,9 @@ VERSION = "2025-06-18"
 POSITION_SCHEMA = {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 3, "maxItems": 3,
                    "description": "仅结构文件适用。局部坐标 [x, y, z]，指定时只处理该方块的方块实体 NBT"}
 PROJECT_FILE_TOOLS = (
+    {"name": "complete_python_packages", "description": "补全作品行为包中缺失的 __init__.py，已有文件保留，可用 preview 只列出缺失文件",
+     "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}, "preview": {"type": "boolean"}},
+                     "required": ["id"]}, "annotations": {"idempotentHint": True, "destructiveHint": False}},
     {"name": "list_project_file_categories", "description": "查看当前作品实际包含的可编辑游戏文件分类和数量",
      "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]},
      "annotations": {"readOnlyHint": True}},
@@ -211,6 +215,8 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("未找到唯一匹配的项目 ID")
             if name in PROJECT_FILE_NAMES:
                 try:
+                    if name == "complete_python_packages":
+                        return complete_python_packages(matches[0].folder, preview=args.get("preview", False))
                     if name == "list_project_file_categories":
                         return list_project_file_categories(matches[0])
                     if name == "list_project_files":

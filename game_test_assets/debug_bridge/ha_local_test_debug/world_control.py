@@ -9,10 +9,10 @@ from .script_output import as_unicode
 
 class WorldControl(object):
     "在客户端应用的计时器上处理存档切换，退出世界后继续监听。"
-    def __init__(self, directory, token, level_id, engine):
+    def __init__(self, directory, token, world, engine):
         self.directory = directory
         self.token = token
-        self.level_id = level_id
+        self.worlds, self.level_id = os.path.split(os.path.normpath(as_unicode(world)))
         self.engine = engine
         # 存档重载会清空模组全局变量，应用计时器仍持有此实例。
         self.files = os
@@ -24,6 +24,7 @@ class WorldControl(object):
         self.result = os.path.join(directory, "world.result")
         self.client_ready = os.path.join(directory, "client.ready")
         self.ready = os.path.join(directory, "world.ready")
+        self.foreign = os.path.join(directory, "world.foreign")
         self.announced = False
         self.pending = None
         self.reply = None
@@ -38,19 +39,28 @@ class WorldControl(object):
         try:
             if not self.announced:
                 with open(self.ready, "wb") as stream:
-                    stream.write("1")
+                    stream.write(b"2")
                 self.announced = True
             self.update()
             if self.reply is not None and not self.files.path.isfile(self.result):
                 temporary = self.result + ".tmp"
                 with open(temporary, "wb") as stream:
-                    stream.write(self.codec.dumps(self.reply))
+                    stream.write(self.codec.dumps(self.reply).encode("ascii"))
                 self.files.rename(temporary, self.result)
                 self.reply = None
         except (IOError, OSError, ValueError):
             # 桌面端可能正在移除请求或清理会话目录。
             pass
         return True
+
+    def join_target(self, options):
+        level_id = options.get("level_id", self.level_id)
+        if (not isinstance(level_id, basestring) or not level_id or level_id in (".", "..")
+                or level_id[-1] in " ." or any(char in '<>:"/\\|?*' or ord(char) < 32 for char in level_id)):
+            raise ValueError("Invalid local world ID")
+        if not self.files.path.isfile(self.files.path.join(self.worlds, level_id, "level.dat")):
+            raise ValueError("Local world has no level.dat")
+        return level_id
 
     def update(self):
         if self.pending is not None:
@@ -76,17 +86,36 @@ class WorldControl(object):
             self.respond(request_id, False, u"未知的存档操作")
             return
         joining = action == "start_local_game"
-        if self.files.path.isfile(self.client_ready) == joining:
-            self.respond(request_id, False, u"测试存档已连接" if joining else u"当前没有可退出的测试存档")
+        in_foreign_world = self.files.path.isfile(self.foreign)
+        if (in_foreign_world or self.files.path.isfile(self.client_ready)) == joining:
+            self.respond(request_id, False, u"请先退出当前存档" if joining else u"当前没有可退出的存档")
             return
+        starting_foreign = False
         try:
-            result = self.engine.start_local_game(self.level_id) if joining else self.engine.quit_local_game()
+            if joining:
+                level_id = self.join_target(command.get("options", {}))
+                starting_foreign = self.files.path.normcase(level_id) != self.files.path.normcase(self.level_id)
+                if starting_foreign:
+                    with open(self.foreign, "wb"):
+                        pass
+                result = self.engine.start_local_game(level_id.encode("utf-8"))
+            else:
+                result = self.engine.quit_local_game()
         except Exception:
+            if starting_foreign and self.files.path.isfile(self.foreign):
+                self.files.remove(self.foreign)
             detail = self.to_unicode(self.format_error().strip().splitlines()[-1])
             self.respond(request_id, False, detail)
             return
         if result is False:
+            if starting_foreign or in_foreign_world:
+                self.files.remove(self.foreign)
             self.respond(request_id, False, u"游戏拒绝执行存档切换")
+        elif starting_foreign:
+            self.respond(request_id, True, u"已提交加入存档 %s，请查看游戏窗口" % level_id)
+        elif in_foreign_world:
+            self.files.remove(self.foreign)
+            self.respond(request_id, True, u"已提交退出存档，请查看游戏窗口")
         else:
             self.pending = (request_id, joining, expires)
 
@@ -102,7 +131,7 @@ def install_world_control(system, directory, token):
         previous = getattr(app, "_ha_test_world_control", None)
         if previous is not None and (previous.directory, previous.token) == (directory, token):
             return
-        control = WorldControl(directory, token, level_id, clientlevel)
+        control = WorldControl(directory, token, world, clientlevel)
         if not hasattr(app, "_ha_test_world_control"):
             def poll_current():
                 # 一个进程只保留一个轮询。桌面端回收会话目录后释放旧控制器。

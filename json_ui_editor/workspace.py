@@ -1,5 +1,6 @@
 "作品库内的 JSON UI 可视化工作区。"
 from functools import partial
+from math import isfinite
 import json
 import os
 from queue import Empty, Queue
@@ -13,14 +14,14 @@ from PIL import Image, ImageGrab, ImageOps, ImageTk
 
 from bedrock_ui.dialogs import ask_text, colorchooser, messagebox
 from bedrock_ui.theme import BG, CARD, FIELD, FONT, INK, MUTED
-from bedrock_ui.widgets import button, checkbox, dropdown, text_input
-from mod_editor.documents import Configuration, Document, linked, parse_jsonc
+from bedrock_ui.widgets import button, checkbox, dropdown, slider, text_input
+from mod_editor.documents import UI_CONFIG_STEMS, Configuration, Document, linked, parse_jsonc
 from mod_editor.editor import EditorDialog, source_area
 
 from .layout import ANCHORS, PREVIEW_BINDINGS, PREVIEW_VARIABLES, effective, layout, vector, visual_value
 from .items import item_properties
 from .model import CONTROLS, UiProject, control_data, obj_at
-from .preview import NEAREST, Preview, image_region, load_image, rgb, texture_metadata
+from .preview import NEAREST, Preview, borders, image_region, legacy_nine_slice, load_image, rgb, texture_metadata
 
 CONTROL_FAMILIES = {
     "面板": {"screen", "panel", "input_panel"},
@@ -76,9 +77,30 @@ GROUPS = {
         "button_mappings": ("按键映射", []),
     },
 }
+IMAGE_FIELDS = {
+    "color": GROUPS["布局与渲染"]["color"], "grayscale": ("去色", False),
+    "clip_direction": ("裁剪方向", ""), "clip_ratio": ("裁剪比例", 0.0),
+    "uv": ("UV 起点", [0, 0]), "uv_size": ("UV 尺寸", [0, 0]),
+    "rotate_pivot": ("旋转锚点", [0.5, 0.5]), "rotate_angle": ("旋转角度", 0.0),
+    "tiled": ("平铺类型", False), "tiled_scale": ("平铺缩放比例", [1.0, 1.0]),
+    "bilinear": ("双线性缩放", False),
+}
+IMAGE_ADAPTATION = {
+    "keep_ratio": ("保持宽高比", True), "fill": ("填充", False),
+    "is_new_nine_slice": ("九宫类型", False),
+}
+LEGACY_SLICE_FIELDS = {
+    "nine_slice_left": ("左边距", 0), "nine_slice_top": ("上边距", 0),
+    "nine_slice_right": ("右边距", 0), "nine_slice_bottom": ("下边距", 0),
+}
+IMAGE_ENUMS = {
+    "clip_direction": (("", "无"), ("left", "左"), ("right", "右"), ("up", "上"),
+                       ("down", "下"), ("center", "中心")),
+    "tiled": ((False, "关闭平铺"), (True, "启用平铺"), ("x", "横向平铺"), ("y", "纵向平铺")),
+    "is_new_nine_slice": ((False, "原版九宫"), (True, "旧版九宫")),
+}
+IMAGE_VECTORS = {"uv", "uv_size", "rotate_pivot", "tiled_scale"}
 TYPE_FIELDS = {
-    "image": {"texture": ("贴图", ""), "uv": ("UV 起点", [0, 0]), "uv_size": ("UV 尺寸", [0, 0]),
-              "tiled": ("平铺贴图", False), "nineslice_size": ("九宫格边距", 0)},
     "label": {"text": ("文字", ""), "text_alignment": ("对齐", "center"), "font_scale_factor": ("字号倍率", 1.0),
               "shadow": ("文字阴影", False), "localize": ("读取语言键", False)},
     "stack_panel": {"orientation": ("布局方向", "vertical")},
@@ -311,8 +333,7 @@ class JsonUiEditor(tk.Frame):
                 self.assets = result
                 self.draw_files()
                 candidates = result.records
-                path = previous if previous in candidates else next(
-                    (path for path in candidates if candidates[path].kind == "界面"), next(iter(candidates), None))
+                path = previous if previous in candidates else next(iter(candidates), None)
                 if path is not None:
                     self.open_file(path, discard=True)
                 else:
@@ -348,6 +369,8 @@ class JsonUiEditor(tk.Frame):
             self.open_file(path)
 
     def open_file(self, path, discard=False):
+        if path not in self.assets.records:
+            return
         if not discard and (self.document and self.document.record.path == path or not self.can_discard()):
             return
         try:
@@ -635,7 +658,20 @@ class JsonUiEditor(tk.Frame):
                      wraplength=240, justify="left").grid(row=row, column=0, columnspan=2, sticky="w", padx=7, pady=5)
             return
         texture_keys = {key for part, key, *_ in textures if part is node}
+        display = node.properties
         groups = {**GROUPS, "控件属性": TYPE_FIELDS.get(node.kind, {})}
+        if node.kind == "image":
+            settings = self.image_adaptation(node)
+            groups = {
+                "尺寸与锚点": GROUPS["尺寸与锚点"],
+                "布局与渲染": {key: pair for key, pair in GROUPS["布局与渲染"].items() if key != "color"},
+                "图片": IMAGE_FIELDS, "图片适配": settings,
+                "变量、绑定与动画": GROUPS["变量、绑定与动画"],
+            }
+            # 九宫显示值还包括继承来的模式以及贴图旁的九宫配置。
+            display = node.properties | {key: pair[1] for key, pair in settings.items()}
+            texture_keys.update(("texture", "nine_slice", "nine_slice_buttom", *LEGACY_SLICE_FIELDS, "nineslice_size"))
+            texture_keys.difference_update(settings)
         names = {key for group in groups.values() for key in group}
         groups["其他属性"] = {key: (key, value) for key, value in node.properties.items() if key not in names}
         for title, fields in groups.items():
@@ -648,12 +684,42 @@ class JsonUiEditor(tk.Frame):
                 row=row, column=0, columnspan=2, sticky="ew", pady=(5, 2))
             row += 1
             for key, (label, default) in shown.items():
-                self.field(row, node, key, label, node.properties.get(key, node.kind if key == "type" else default))
+                self.field(row, node, key, label, display.get(key, node.kind if key == "type" else default))
                 row += 1
         actions = tk.Frame(self.fields, bg=CARD)
         actions.grid(row=row, column=0, columnspan=2, sticky="ew", padx=5, pady=6)
         button(actions, "新增变量", partial(self.add_property, "$")).pack(side="left", padx=2)
         button(actions, "新增属性", self.add_property).pack(side="left", padx=2)
+
+    def image_adaptation(self, node):
+        values = node.properties
+        props, _ = effective(node, PREVIEW_VARIABLES | node.inherited_variables,
+                             PREVIEW_BINDINGS | self.bindings, self.assets, None)
+        path = self.assets.texture(props.get("texture"), self.document.record.pack)
+        meta = {}
+        if path:
+            metadata = path.with_suffix(".json")
+            try:
+                if metadata.is_file() and not linked(metadata):
+                    meta = texture_metadata(metadata, metadata.stat().st_mtime_ns)
+            except OSError:
+                pass
+        edges = borders(props, meta)
+        legacy = legacy_nine_slice(props)
+        mode = values.get("is_new_nine_slice", legacy)
+        fields = {key: (label, values.get(key, default)) for key, (label, default) in IMAGE_ADAPTATION.items()
+                  if key != "is_new_nine_slice"}
+        fields["nine_slice_active"] = ("正在使用九宫", "是" if any(edges) else "否")
+        fields["is_new_nine_slice"] = (IMAGE_ADAPTATION["is_new_nine_slice"][0], mode)
+        if legacy:
+            for key, (label, default) in LEGACY_SLICE_FIELDS.items():
+                if key == "nine_slice_bottom":
+                    default = values.get("nine_slice_buttom", default)
+                fields[key] = label, values.get(key, default)
+        else:
+            size = values.get("nineslice_size", values.get("nine_slice", list(edges)))
+            fields["nineslice_size"] = "九宫边距", size
+        return fields
 
     def draw_item_property(self, node, row, term):
         if node.properties.get("renderer") != "inventory_item_renderer" or (term and term not in "物品渲染 道具材质 inventory_item_renderer"):
@@ -698,7 +764,7 @@ class JsonUiEditor(tk.Frame):
                     slot = slot or "texture"
                 if slot:
                     represented.add(slot)
-                label = TEXTURE_LABELS.get(slot, slot) if slot and slot != "texture" else title or "贴图"
+                label = TEXTURE_LABELS.get(slot, slot) if slot and slot != "texture" else title or "使用贴图"
                 owner, key = (node, slot) if slot else (part, "texture")
                 if isinstance(value, str):
                     entries.append((owner, key, label, value, values))
@@ -716,7 +782,7 @@ class JsonUiEditor(tk.Frame):
             if key not in represented and isinstance(value, str):
                 entries.append((node, key, TEXTURE_LABELS.get(key, key), value, {}))
         if node.kind == "image" and "texture" not in node.properties:
-            entries.insert(0, (node, "texture", "贴图", "", {}))
+            entries.insert(0, (node, "texture", "使用贴图", "", props))
         return entries
 
     def draw_textures(self, node, textures, term):
@@ -780,11 +846,49 @@ class JsonUiEditor(tk.Frame):
         box = tk.Frame(self.fields, bg=CARD)
         box.grid(row=row, column=1, sticky="ew", padx=(0, 6), pady=3)
         action = partial(self.set_field, node.path, key)
-        if key in obj_at(self.data, node.path) and key != "type":
+        if key in obj_at(self.data, node.path) and key not in ("type", "nine_slice_active"):
             def remove(body):
                 body.pop(key, None)
             button(box, "−", partial(self.change, node.path, remove, node.path), width=2).pack(side="right")
-        if type(value) is bool:
+        choices = IMAGE_ENUMS.get(key) if node.kind == "image" else None
+        if key == "nine_slice_active":
+            control = ttk.Label(box, text=value)
+        elif choices and (type(value) is bool or isinstance(value, str) and not value.startswith(("$", "#", "@"))):
+            if key == "tiled" and value == "xy":
+                choices = tuple(("xy" if setting is True else setting, label) for setting, label in choices)
+            control = self.choice(box, value, choices, action, editable=False, show_keys=False)
+        elif key == "clip_ratio" and type(value) in (int, float):
+            control = tk.Frame(box, bg=CARD)
+            gauge = tk.DoubleVar(control, value=value)
+            scale = slider(control, minimum=0, maximum=1, variable=gauge)
+            scale.pack(side="left", fill="x", expand=True, padx=(0, 5))
+            amount = ttk.Spinbox(control, from_=0, to=1, increment=0.05, width=5, style="Inspector.TSpinbox")
+            amount.configure(textvariable=gauge, format="%.2f")
+            amount.pack(side="right")
+
+            def apply_ratio(_event=None):
+                try:
+                    ratio = float(amount.get())
+                    if not 0 <= ratio <= 1:
+                        raise ValueError
+                except ValueError:
+                    self.status.set("裁剪比例应在 0 到 1 之间")
+                else:
+                    action(round(ratio, 5))
+                return "break"
+
+            amount.bind("<Return>", apply_ratio)
+            scale.bind("<ButtonRelease-1>", apply_ratio, add="+")
+            button(box, "应用", apply_ratio).pack(side="right")
+        elif key == "nineslice_size" and (type(value) in (int, float) or
+                                           isinstance(value, list) and len(value) in (1, 2, 4)):
+            parts = value if isinstance(value, list) else [value]
+            parts = parts * (4 // len(parts))
+            control = self.image_numbers(box, parts, ("左", "上", "右", "下"), action, minimum=0)
+        elif key in IMAGE_VECTORS and isinstance(value, list) and len(value) == 2:
+            control = self.image_numbers(box, value, ("X", "Y"), action,
+                                         minimum=0 if key in ("uv_size", "tiled_scale") else -1000000)
+        elif type(value) is bool:
             var = tk.BooleanVar(box, value=value)
             control = checkbox(box, "", var, style="Property.TCheckbutton", command=lambda: action(var.get()))
             control.variable = var
@@ -811,7 +915,7 @@ class JsonUiEditor(tk.Frame):
                               relief="flat", wrap="word")
             control.insert("1.0", value)
             button(box, "应用", lambda: action(control.get("1.0", "end-1c"))).pack(side="right")
-        elif (key in ("offset", "size", "min_size", "max_size", "clip_offset", "uv", "uv_size", "grid_dimensions")
+        elif (key in ("offset", "size", "min_size", "max_size", "clip_offset", "grid_dimensions")
                 and isinstance(value, list) and len(value) == 2):
             control = tk.Frame(box, bg=CARD)
             vars_ = [tk.StringVar(control, item if isinstance(item, str) else json_text(item)) for item in value]
@@ -825,14 +929,18 @@ class JsonUiEditor(tk.Frame):
         elif isinstance(value, (dict, list)) or value is None:
             control = button(box, "编辑 JSON", partial(self.json_dialog, label, value, action))
         else:
-            control = ttk.Spinbox(box, from_=-1000000, to=1000000, increment=0.05 if isinstance(value, float) else 1,
-                                  width=8) if type(value) in (int, float) else text_input(box, width=9)
+            minimum = 0 if key in LEGACY_SLICE_FIELDS else -1000000
+            kind = float if key == "rotate_angle" and type(value) in (int, float) else type(value)
+            control = (ttk.Spinbox(box, from_=minimum, to=1000000, increment=0.05 if kind is float else 1,
+                                   width=8, style="Inspector.TSpinbox")
+                       if kind in (int, float) else text_input(box, width=9))
             control.insert(0, str(value))
 
             def apply(_event=None):
                 try:
-                    result = type(value)(control.get())
-                    if type(value) is float and (not -1000000 <= result <= 1000000 or key == "alpha" and not 0 <= result <= 1):
+                    result = kind(control.get())
+                    if ((kind is float or key in LEGACY_SLICE_FIELDS) and not minimum <= result <= 1000000
+                        or key == "alpha" and kind is float and not 0 <= result <= 1):
                         raise ValueError
                 except ValueError:
                     self.status.set(f"{label} 的数值无效")
@@ -849,6 +957,48 @@ class JsonUiEditor(tk.Frame):
         if not isinstance(control, ttk.Combobox):
             control.bind("<MouseWheel>", self.scroll_properties, add="+")
 
+    def image_numbers(self, box, values, labels, action, *, minimum):
+        control = tk.Frame(box, bg=CARD)
+        fields = []
+        control.columnconfigure((0, 1), weight=1, uniform="axis")
+        for index, (value, label) in enumerate(zip(values, labels)):
+            cell = tk.Frame(control, bg=CARD)
+            cell.grid(row=index // 2, column=index % 2, sticky="ew", padx=(0, 3), pady=1)
+            ttk.Label(cell, text=label).pack(side="left", padx=(0, 2))
+            if type(value) in (int, float):
+                entry = ttk.Spinbox(cell, from_=minimum, to=1000000, increment=0.05 if type(value) is float else 1,
+                                    width=2, style="Inspector.TSpinbox")
+                entry.set(str(value))
+            else:
+                entry = text_input(cell, width=2)
+                entry.insert(0, str(value))
+            entry.pack(side="left", fill="x", expand=True)
+            fields.append(entry)
+
+        def apply(_event=None):
+            proposed = []
+            for entry, value in zip(fields, values):
+                raw = entry.get().strip()
+                if type(value) in (int, float):
+                    try:
+                        number = float(raw)
+                        if not isfinite(number) or not minimum <= number <= 1000000:
+                            raise ValueError
+                    except ValueError:
+                        self.status.set("请输入有效的图片属性数值")
+                        return "break"
+                    proposed.append(int(number) if number.is_integer() else number)
+                else:
+                    proposed.append(self.unit(raw))
+            action(proposed)
+            return "break"
+
+        for entry in fields:
+            entry.bind("<Return>", apply)
+            entry.bind("<MouseWheel>", self.scroll_properties, add="+")
+        button(box, "应用", apply).pack(side="right")
+        return control
+
     @staticmethod
     def unit(value):
         if re.fullmatch(r"[+-]?\d+(?:\.\d+)?", value.strip()):
@@ -856,8 +1006,8 @@ class JsonUiEditor(tk.Frame):
         return value
 
     @staticmethod
-    def choice(parent, value, pairs, action, *, editable):
-        labels = {f"{label} · {key}" if label != key else key: key for key, label in pairs}
+    def choice(parent, value, pairs, action, *, editable, show_keys=True):
+        labels = {f"{label} · {key}" if show_keys and label != key else label: key for key, label in pairs}
         current = next((label for label in labels if labels[label] == value), value)
         control = dropdown(parent, values=tuple(labels) if current in labels else (current, *labels),
                            width=10, editable=editable)
@@ -1041,6 +1191,9 @@ class JsonUiEditor(tk.Frame):
         name = ask_text("新建 JSON UI", "文件名和命名空间使用字母、数字及下划线", parent=self, initialvalue="new_ui")
         if not name:
             return
+        if name.casefold() in UI_CONFIG_STEMS:
+            self.status.set("该文件名用于界面配置，请使用其他名称")
+            return
         if not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", name) or os.path.isreserved(name):
             self.status.set("文件名或命名空间无效")
             return
@@ -1076,8 +1229,6 @@ class JsonUiEditor(tk.Frame):
             return False
         current = self.document.record
         self.assets.records[current.path] = current
-        if current.path.name == "_ui_defs.json":
-            self.update_registrations(current.pack, self.data)
         self.draw_files()
         self.status.set(f"已保存 · {current.relative}")
         return True
@@ -1111,7 +1262,6 @@ class JsonUiEditor(tk.Frame):
                 values.append(current.relative)
                 registration.source = registration.replace(("ui_defs",), values)
                 registration.save()
-            self.assets.records[path] = record
             self.update_registrations(current.pack, data)
             self.draw_files()
             self.status.set(f"已注册 · {current.relative}")
