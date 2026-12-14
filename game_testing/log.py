@@ -24,11 +24,12 @@ import win32file
 import win32gui
 import win32process
 
-from bedrock_ui.dialogs import messagebox
+from bedrock_ui.dialogs import CenteredDialog, messagebox
 from bedrock_ui.navigation import SearchField
 from bedrock_ui.syntax_text import SyntaxText
 from bedrock_ui.skin import PixelMenu, icon_tooltip, pixel_icon, skin_for
 from bedrock_ui.theme import BG, CARD, FIELD, FONT, INK, MUTED, PAPER_INK
+from bedrock_ui.widgets import dropdown
 from game_testing.debug import (ACTION_LABELS, RENDER_RELOADS, UI_RELOAD, UI_RELOAD_LABEL, WORLD_ACTIONS,
                                 WORLD_SIDE, watch_python_changes)
 from game_testing.startup import GameStartup, ProcessMonitor
@@ -262,7 +263,11 @@ def read_session_log(session, source="game", limit=100, python_json_only=False, 
 def read_log(text_bytes):
     try:
         return text_bytes.decode("utf-8")
-    except UnicodeDecodeError:
+    except UnicodeDecodeError as error:
+        # 游戏输出的长 Python 日志可能在 2 KiB 边界后夹杂无效字节。
+        if (text_bytes.startswith(b"[Python]") and error.end >= 2048
+                and not text_bytes[:error.start].isascii()):
+            return text_bytes.decode("utf-8", errors="replace")
         return text_bytes.decode("gb18030", errors="replace")
 
 
@@ -454,11 +459,13 @@ class LogTab:
         icon_tooltip(self.exit_tools_button, "优雅退出或强制退出当前测试游戏")
         self.world_buttons = {}
         for action, label in reversed(tuple(WORLD_ACTIONS.items())):
-            control = ttk.Button(bar, text=label, command=lambda name=action: self.send(WORLD_SIDE, name))
+            joining = action == "start_local_game"
+            handler = self.choose_join_world if joining else lambda: self.send(WORLD_SIDE, "quit_local_game")
+            control = ttk.Button(bar, text=label + ("…" if joining else ""), command=handler)
             control.state(("disabled",))
             control.pack(side="right", padx=(6, 0))
             self.world_buttons[action] = control
-            icon_tooltip(control, "通过本地调试控制当前测试存档")
+            icon_tooltip(control, "选择要加入的本地存档" if joining else "退出存档并保留游戏进程")
         if (session.world / PYCHARM_ATTACH).is_file():
             ttk.Button(bar, text="复制 PyCharm 附加配置", command=self.copy_pycharm_attach).pack(side="right", padx=(8, 0))
         search = ttk.Frame(self.panel)
@@ -589,7 +596,38 @@ class LogTab:
                          args=(debug, stop, lambda: self.session.process.poll() is None,
                                lambda error: self.watch_messages.put((stop, error))), daemon=True).start()
 
-    def send(self, side, action):
+    def choose_join_world(self):
+        try:
+            saves = self.session.debug.local_worlds()
+        except OSError as error:
+            self.debug_status.set(f"无法读取本地存档：{error}")
+            return
+        if not saves:
+            self.debug_status.set("游戏数据目录里没有可加入的存档")
+            return
+
+        window = CenteredDialog(self.panel.winfo_toplevel(), "加入游戏")
+        content = ttk.Frame(window, padding=14)
+        content.pack(fill="both", expand=True)
+        ttk.Label(content, text="选择本地存档").pack(anchor="w")
+        choices = dropdown(content, width=57, values=[
+            f"{name} ({level_id})" if name != level_id else level_id for level_id, name in saves])
+        choices.pack(fill="x", pady=(6, 12))
+        choices.current(0)
+
+        def join(_event=None):
+            index = choices.current()
+            if index >= 0:
+                level_id = saves[index][0]
+                window.dismiss(lambda: self.send(WORLD_SIDE, "start_local_game", level_id=level_id))
+
+        ttk.Button(content, text="加入", command=join, style="Action.TButton").pack(side="right")
+        ttk.Button(content, text="取消", command=window.dismiss).pack(side="right", padx=(0, 6))
+        window.bind("<Return>", join)
+        window.bind("<Escape>", lambda _: window.dismiss())
+        window.show()
+
+    def send(self, side, action, **options):
         if (self.session.debug is None or self.sending or self.session.process.poll() is not None
                 or self.session.exit_state == "closing"):
             return
@@ -601,15 +639,15 @@ class LogTab:
             self.debug_status.set("正在同步界面 JSON 并重载…")
         else:
             self.debug_status.set("正在同步模组包…" if action in ("restart", *RENDER_RELOADS) else "正在提交…")
-        threading.Thread(target=self.send_request, args=(side, action, code), daemon=True).start()
+        threading.Thread(target=self.send_request, args=(side, action, code, options), daemon=True).start()
 
-    def send_request(self, side, action, code):
+    def send_request(self, side, action, code, options):
         message = None
         try:
             if action == UI_RELOAD:
                 message = reload_game_ui(self.session)["message"]
             else:
-                self.session.debug.send(side, action, code)
+                self.session.debug.send(side, action, code, **options)
         except (OSError, ValueError) as error:
             message = str(error)
         self.send_updates.put(message)
@@ -626,6 +664,8 @@ class LogTab:
             client = "已连接" if "client" in connected else "等待连接"
             server = "已连接" if "server" in connected else "等待连接"
             connection = f"本地调试  ·  客户端{client}  ·  服务端{server}"
+        elif world_controls and debug.foreign_world_requested():
+            connection = "已请求加入其他存档，可在游戏里查看，也可点击「退出存档」"
         elif world_controls:
             connection = "测试存档未连接，可点击「加入游戏」"
         else:
@@ -655,15 +695,16 @@ class LogTab:
             self.debug_status.set(update or "等待游戏响应…")
         for side, button in self.debug_actions:
             available = (side in connected and not self.sending and side not in debug.pending
-                         and (side != "client" or WORLD_SIDE not in debug.pending)
+                         and WORLD_SIDE not in debug.pending
                          and self.session.exit_state != "closing")
             state = "!disabled" if available else "disabled"
             if not button.instate((state,)):
                 button.state((state,))
         can_change_world = (world_controls and not self.sending and self.session.exit_state != "closing"
-                            and WORLD_SIDE not in debug.pending and "client" not in debug.pending)
+                            and not any(side in debug.pending for side in (WORLD_SIDE, "client", "server")))
+        joined = debug.world_joined() if can_change_world else False
         for action, control in self.world_buttons.items():
-            available = can_change_world and (("client" in connected) == (action == "quit_local_game"))
+            available = can_change_world and (joined == (action == "quit_local_game"))
             state = "!disabled" if available else "disabled"
             if not control.instate((state,)):
                 control.state((state,))
@@ -680,6 +721,8 @@ class LogTab:
                 detail = result.get("message", "")
                 if label:
                     outcome = "成功" if success else "失败"
+                    if side == WORLD_SIDE and success and detail.startswith("已提交"):
+                        outcome = "已提交"
                     self.record_debug(f"[{side}] {label}{outcome}：{detail}", "INFO" if success else "ERROR")
                     if result.get("action") == "reload" and result.get("request_id"):
                         summary = debug.get_reply(result["request_id"])

@@ -9,6 +9,7 @@ from game_testing.cli import add_game_commands, run_game_command
 from game_testing.launcher import PYCHARM_PORT, find_project, launch_project_test
 from work_library.library import export_project, locate_download, resolve_download, scan_projects
 from desktop_tools.python_test import execute_local_python
+from work_library.python_packages import complete_python_packages
 from desktop_tools.project_files import list_project_file_categories, list_project_files, project_text, write_project_text
 
 
@@ -38,6 +39,9 @@ def main(argv=None):
     launch.add_argument("--pycharm-port", type=int, nargs="?", const=PYCHARM_PORT, default=PYCHARM_PORT,
                         help="设置本地调试的 PyCharm 端口，默认 5678")
     launch.add_argument("--world-options", type=Path, help="从 JSON 文件读取本地测试世界设置")
+    packages = commands.add_parser("complete-python-packages", help="补全作品行为包中缺失的 __init__.py")
+    packages.add_argument("project")
+    packages.add_argument("--preview", action="store_true", help="只列出缺失文件")
     python = commands.add_parser("python", help="使用内置 Python 执行本地脚本")
     inputs = python.add_mutually_exclusive_group(required=True)
     inputs.add_argument("script", type=Path, nargs="?", help="本地 .py 文件")
@@ -105,6 +109,10 @@ def main(argv=None):
             print(json.dumps(game_session_info(launched), ensure_ascii=False))
             return
         project = find_project(projects, args.project)
+        if args.command == "complete-python-packages":
+            result = complete_python_packages(project.folder, preview=args.preview)
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return int(bool(result["errors"]))
         if args.command == "files":
             if args.file_action == "list":
                 result = list_project_files(project, args.kind)

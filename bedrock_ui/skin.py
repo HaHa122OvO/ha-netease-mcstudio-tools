@@ -21,7 +21,7 @@ def slice_edges(size, edge):
     return left, top, min(right, width - 1 - left), min(bottom, height - 1 - top)
 
 
-def nine_slice(source, edge, size):
+def nine_slice(source, edge, size, sampling=Image.Resampling.NEAREST):
     target = Image.new("RGBA", size)
     sx, sy = source.size
     tx, ty = size
@@ -37,7 +37,7 @@ def nine_slice(source, edge, size):
                 continue
             patch = source.crop((source_x[column], source_y[row], source_x[column + 1], source_y[row + 1]))
             if patch.width and patch.height:
-                patch = patch.resize((width, height), Image.Resampling.NEAREST)
+                patch = patch.resize((width, height), sampling)
                 target.paste(patch, (target_x[column], target_y[row]))
     return target
 

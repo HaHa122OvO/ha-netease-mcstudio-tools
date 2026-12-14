@@ -4,7 +4,8 @@ from functools import cached_property
 import os
 from pathlib import Path
 
-from mod_editor.documents import Configuration, _pack_roots, linked, parse_jsonc, read_source
+from mod_editor.documents import (UI_CONFIG_STEMS, UI_DEFINITION_STEMS, Configuration, _pack_roots, linked,
+                                  parse_jsonc, read_source)
 
 from .layout import merge_variables, resolve
 
@@ -125,14 +126,13 @@ class UiProject:
             declared = registered_paths(pack)
             for path in safe_files(pack / "ui", {".json", ".jsonc"}):
                 relative = path.relative_to(pack).as_posix()
-                internal = path.name in ("_ui_defs.json", "_global_variables.json")
-                if local:
-                    kind = "界面配置" if internal else "界面"
-                    self.records[path] = Configuration(path, pack, self.root, kind, "资源包", path.stem)
+                stem = path.stem.casefold()
+                if stem in UI_DEFINITION_STEMS:
+                    continue
+                if local and stem not in UI_CONFIG_STEMS:
+                    self.records[path] = Configuration(path, pack, self.root, "界面", "资源包", path.stem)
                     if relative in declared:
                         self.registered.add(path)
-                if path.name == "_ui_defs.json":
-                    continue
                 try:
                     data, _ = parse_jsonc(read_source(path))
                 except (OSError, ValueError, RecursionError):
@@ -161,7 +161,7 @@ class UiProject:
             paths.append(self.current_path)
         for path in paths:
             data = self.files[path]
-            if path.name == "_global_variables.json":
+            if path.stem.casefold() == "_global_variables":
                 self.globals.update({key: value for key, value in data.items() if key.startswith("$")})
                 continue
             namespace = self.namespace(path, data)

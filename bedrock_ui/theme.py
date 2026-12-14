@@ -130,6 +130,7 @@ def configure_theme(window):
                     fieldbackground=PAPER, background=PAPER, arrowcolor=PAPER_INK, arrowsize=11)
     style.map("TSpinbox", foreground=[("disabled", PAPER_MUTED), ("readonly", PAPER_INK)],
               fieldbackground=[("disabled", PAPER), ("readonly", PAPER)])
+    style.configure("Inspector.TSpinbox", arrowsize=21)
 
     skin.element(style, "Bedrock.Combo.popup", "dropdown_background", tile_size=(144, 144))
     style.layout("ComboboxPopdownFrame", [("Bedrock.Combo.popup", {"sticky": "nswe"})])

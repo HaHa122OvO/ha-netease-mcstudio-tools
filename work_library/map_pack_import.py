@@ -56,6 +56,19 @@ def discover_packs(folder):
     return [read_pack(candidate) for candidate in candidates]
 
 
+def project_pack_roots(project):
+    roots = [project]
+    for folder in (project, project / "behavior_packs", project / "resource_packs"):
+        if folder.is_dir() and not linked(folder):
+            roots.extend(path for path in sorted(folder.iterdir())
+                         if path.is_dir() and not path.name.startswith(".") and not linked(path))
+    for path in dict.fromkeys(roots):
+        try:
+            yield path, read_pack(path).kind
+        except (KeyError, OSError, ValueError, TypeError):
+            continue
+
+
 def linked(path):
     return path.is_symlink() or path.is_junction()
 
