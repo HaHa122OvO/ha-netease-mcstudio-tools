@@ -30,6 +30,7 @@ from work_library.map_pack_import import ImportWindow, discover_packs, linked, p
 from bedrock_ui.dialogs import CenteredDialog, ask_text, filedialog, messagebox, simpledialog
 from game_testing.launcher import GameTestDialog, find_game_versions
 from game_testing.map_source import open_test_map
+from work_library.pack_layout import complete_pack_directories, required_pack_directories, validate_pack_directory
 from work_library.recycle_project import recycle_project
 from work_library.export_source import PythonCleanup, captures_docstrings, strip_python_source
 from work_library.python_packages import complete_python_packages
@@ -353,6 +354,31 @@ def export_entries(folder, include_editor, *, clean_idea=False, ignore_run=False
             yield entry
 
 
+def standalone_archive_packs(folder):
+    names = set()
+    for pack in discover_packs(folder):
+        if linked(pack.folder) or not pack.folder.resolve().is_relative_to(folder) or linked(pack.folder / "manifest.json"):
+            raise ValueError(f"无法打包链接目录或清单：{pack.folder.name}")
+        name = pack.folder.name
+        suffix = 2
+        while name.casefold() in names:
+            name = f"{pack.folder.name}_{suffix}"
+            suffix += 1
+        names.add(name.casefold())
+        yield pack, Path(name)
+
+
+def archive_pack_directories(folder, packs_only):
+    if packs_only:
+        packs = ((pack.folder, pack.kind, prefix) for pack, prefix in standalone_archive_packs(folder))
+    else:
+        packs = ((pack, side, pack.relative_to(folder)) for pack, side in project_pack_roots(folder))
+    for pack_folder, side, prefix in packs:
+        for directory in required_pack_directories(pack_folder, side):
+            validate_pack_directory(directory)
+            yield prefix / directory.name
+
+
 def archive_entries(project, folder, include_editor, packs_only, *, clean_idea=None):
     if clean_idea is None:
         clean_idea = packs_only
@@ -364,18 +390,10 @@ def archive_entries(project, folder, include_editor, packs_only, *, clean_idea=N
         raise ValueError("仅导出行为包和资源包适用于附加包工程")
     if include_editor:
         raise ValueError("仅导出行为包和资源包不能同时包含工程编辑信息")
-    names = set()
-    for pack in discover_packs(folder):
-        if linked(pack.folder) or not pack.folder.resolve().is_relative_to(folder) or linked(pack.folder / "manifest.json"):
-            raise ValueError(f"无法打包链接目录或清单：{pack.folder.name}")
-        name = pack.folder.name
-        suffix = 2
-        while name.casefold() in names:
-            name = f"{pack.folder.name}_{suffix}"
-            suffix += 1
-        names.add(name.casefold())
+    for pack, prefix in standalone_archive_packs(folder):
         for entry in export_entries(pack.folder, False, clean_idea=clean_idea, ignore_run=True):
-            yield entry, Path(name) / entry.relative_to(pack.folder)
+            yield entry, prefix / entry.relative_to(pack.folder)
+
 
 
 def preview_export(project, packs_only=False):
@@ -436,6 +454,9 @@ def export_project(project, target, include_editor, clean_python=False, *, packs
     with atomic_zip(target) as archive:
         if archive_root is not None:
             archive.mkdir(archive_root.as_posix())
+        for directory in archive_pack_directories(folder, packs_only):
+            relative = archive_root / directory if archive_root is not None else directory
+            archive.mkdir(relative.as_posix())
         for entry, relative in entries:
             if archive_root is not None:
                 relative = archive_root / relative
@@ -905,6 +926,12 @@ class ProjectLibrary:
         menu.add_command(label="编辑模组…", command=lambda: self.open_mod_editor(project))
         menu.add_command(label="启动游戏测试…", command=lambda: self.open_game_test(project))
         try:
+            pack_layout = complete_pack_directories(project.folder, preview=True)
+        except (OSError, ValueError):
+            pack_layout = None
+        if pack_layout and (pack_layout["missing"] or pack_layout["errors"]):
+            menu.add_command(label="补全模组必需文件夹", command=lambda: self.complete_pack_layout(project))
+        try:
             missing = complete_python_packages(project.folder, preview=True)["missing"]
         except (OSError, ValueError):
             missing = ()
@@ -1028,6 +1055,22 @@ class ProjectLibrary:
             status = f"已补全 {created} 个 __init__.py"
         else:
             status = "没有需要补全的 __init__.py"
+        self.status.set(f"「{project.name}」 · {status}")
+
+    def complete_pack_layout(self, project):
+        title = "补全模组必需文件夹"
+        if self.can_start_project_task(title):
+            self.start_project_task(project, title, f"正在检查「{project.name}」的模组目录…",
+                                    complete_pack_directories, self.finish_pack_layout, project.folder)
+
+    def finish_pack_layout(self, project, result):
+        created = result["created"]
+        errors = result["errors"]
+        status = f"已补全 {len(created)} 个文件夹" if created else "模组必需文件夹已齐全"
+        if errors:
+            status = f"已补全 {len(created)} 个文件夹，另有 {len(errors)} 处未能处理"
+            details = "\n".join(f"{path} · {error}" for path, error in list(errors.items())[:8])
+            messagebox.showwarning("补全模组必需文件夹", f"{status}\n\n{details}", parent=self.window)
         self.status.set(f"「{project.name}」 · {status}")
 
     def collection_for(self, project):
