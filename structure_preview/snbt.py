@@ -230,29 +230,45 @@ class StructureSource:
     text: str
 
     @classmethod
-    def open(cls, path):
+    def open(cls, path, *, render=True):
         original = file_bytes(path)
         name, root, tail = root_tag(raw_nbt(original), typed=True)
-        return cls(path, original, name, root, tail, format_snbt(root))
+        return cls(path, original, name, root, tail, format_snbt(root) if render else "")
 
     def save(self, source):
         if source == self.text:
             return False
-        root = SnbtReader(source).read()
-        plain = encode_document(self.name, root, self.root, self.tail)
-        _, check, _ = root_tag(plain)
-        decode_structure(check)
-        write_structure(self.path, self.original, plain)
-        return True
+        return self.save_root(SnbtReader(source).read(), preserve_empty_list_types=True)
+
+    def save_root(self, root, *, preserve_empty_list_types=False):
+        plain = encode_document(self.name, root, self.root if preserve_empty_list_types else None, self.tail)
+        decode_structure(root_tag(plain)[1])
+        return write_structure(self.path, self.original, plain)
 
 
-def write_structure(path, original, plain):
+def write_structure(path, original, plain, *, check_target=None):
+    from .concurrency import exclusive_structure_change
+    with exclusive_structure_change(path,"file"):
+        return _write_structure(path, original, plain, check_target=check_target)
+
+
+def _write_structure(path, original, plain, *, check_target=None):
     """Commit against the bytes originally read by the text editor."""
     if len(plain) > MAX_BYTES:
         raise ValueError("编码后的结构超过 128 MiB")
-    encoded = gzip.compress(plain, mtime=0) if original.startswith(b"\x1f\x8b") else plain
-    if linked(path) or file_bytes(path) != original:
-        raise ValueError("结构文件已被其他程序修改，请重新打开后再编辑")
+    def validate():
+        if check_target is not None:
+            check_target()
+        if original is None:
+            if path.exists() or linked(path):
+                raise ValueError("结构文件已存在")
+        elif linked(path) or file_bytes(path) != original:
+            raise ValueError("结构文件已被其他程序修改，请重新打开后再编辑")
+
+    validate()
+    if original is not None and raw_nbt(original) == plain:
+        return False
+    encoded = gzip.compress(plain, mtime=0) if original is not None and original.startswith(b"\x1f\x8b") else plain
     temporary = None
     try:
         with NamedTemporaryFile(dir=path.parent, prefix=".ha-structure-", delete=False) as stream:
@@ -260,15 +276,20 @@ def write_structure(path, original, plain):
             stream.write(encoded)
             stream.flush()
             os.fsync(stream.fileno())
-        if linked(path) or file_bytes(path) != original:
-            raise ValueError("结构文件已被其他程序修改，请重新打开后再编辑")
-        os.replace(temporary, path)
+        validate()
+        if original is not None:
+            os.replace(temporary, path)
+        elif os.name == "nt":
+            os.rename(temporary, path)
+        else:
+            os.link(temporary, path)
     finally:
         if temporary is not None:
             try:
                 os.unlink(temporary)
             except FileNotFoundError:
                 pass
+    return True
 
 
 def block_entity_span(raw, index):
@@ -301,7 +322,7 @@ class BlockEntitySource:
     text: str
 
     @classmethod
-    def open(cls, path, position):
+    def open(cls, path, position, *, render=True):
         if (not isinstance(position, (list, tuple)) or len(position) != 3 or
                 any(type(value) is not int for value in position)):
             raise ValueError("局部坐标必须是三个整数 [x, y, z]")
@@ -314,14 +335,16 @@ class BlockEntitySource:
         if block is None or structure.block_entity_at(position) is None:
             raise ValueError("这个局部坐标没有方块实体 NBT")
         start, end, data = block_entity_span(raw, structure.index(position))
-        return cls(path, original, tuple(position), block.name, start, end, data, format_snbt(data))
+        return cls(path, original, tuple(position), block.name, start, end, data, format_snbt(data) if render else "")
 
     def save(self, source):
         if source == self.text:
             return False
-        edited = SnbtReader(source).read()
-        payload = encode_document(None, edited, self.data, b"")
+        return self.save_root(SnbtReader(source).read(), preserve_empty_list_types=True)
+
+    def save_root(self, edited, *, preserve_empty_list_types=False):
+        payload = encode_document(None, edited, self.data if preserve_empty_list_types else None, b"")
         raw = raw_nbt(self.original)
-        write_structure(self.path, self.original, raw[:self.start] + payload + raw[self.end:])
+        changed = write_structure(self.path, self.original, raw[:self.start] + payload + raw[self.end:])
         self.data = edited
-        return True
+        return changed

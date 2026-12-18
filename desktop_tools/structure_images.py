@@ -1,0 +1,222 @@
+"""Render rectangular areas, slices, and multi-structure layouts."""
+from array import array
+from collections import OrderedDict
+from hashlib import sha256
+from io import BytesIO
+from itertools import product
+from math import isfinite
+import os
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+
+from structure_preview.nbt import Structure
+from structure_preview.operations import AXES, block_id, revision, vector
+from .structure_commands import boolean, combine, number, open_edit
+
+
+RENDER_OPTIONS = ("view", "yaw", "pitch", "width", "height", "from", "to", "min_y", "max_y", "show_grid",
+                  "show_bounds", "hide_roof", "hidden_blocks", "render_custom_models", "render_entities",
+                  "ambient_occlusion", "lighting", "transparent_background", "animation_time",
+                  "texture_overrides", "section_axis", "section_coordinate", "overwrite", "inline", "output")
+VIEWS = ("front", "back", "left", "right", "top", "bottom", "isometric", "orthographic",
+         "perspective", "sheet", "section", "floor_plan")
+CACHE = OrderedDict()
+CACHE_BYTES = 24 * 1024 * 1024
+
+
+def image_bytes(image):
+    with BytesIO() as output:
+        image.save(output, format="PNG")
+        return output.getvalue()
+
+
+def render_bounds(edit, args):
+    low, high = map(list, edit.region(args.get("from"), args.get("to")))
+    if "min_y" in args:
+        low[1] = max(low[1], number(args["min_y"], "min_y", 0, edit.size[1]-1))
+    if "max_y" in args:
+        high[1] = min(high[1], number(args["max_y"], "max_y", 0, edit.size[1]-1))
+    if boolean(args, "hide_roof"):
+        high[1] -= 1
+    if args.get("view") == "section" or "section_coordinate" in args:
+        axis = args.get("section_axis", "y")
+        if axis not in AXES:
+            raise ValueError("section_axis 应为 x、y 或 z")
+        index = AXES.index(axis)
+        high[index] = min(high[index], number(args.get("section_coordinate", (low[index]+high[index])//2),
+                                               "section_coordinate", 0, edit.size[index]-1))
+    if args.get("view") == "floor_plan" and "max_y" not in args:
+        high[1] = low[1]
+    if any(a>b for a,b in zip(low,high)):
+        raise ValueError("指定的渲染范围为空")
+    return tuple(low),tuple(high)
+
+
+def visible_structure(edit, low, high, hidden):
+    source = edit.preview()
+    size = tuple(b-a+1 for a,b in zip(low,high))
+    origin = tuple(a+b for a,b in zip(source.origin,low))
+    banned = {i for i,block in enumerate(source.palette) if block.name in hidden}
+    if not banned and low == (0,0,0) and size == source.size:
+        return source
+    def copy(layer):
+        return array("i",(layer[n] if layer[n] not in banned else -1
+                         for point in product(*(range(a,b+1) for a,b in zip(low,high)))
+                         if (n := source.index(point)) >= 0))
+    return Structure(size,origin,copy(source.primary),
+                     copy(source.secondary) if source.secondary else array("i"),source.palette)
+
+
+def save_png(output, png, overwrite):
+    if not isinstance(output, str):
+        raise ValueError("PNG 输出位置应为绝对路径")
+    target = Path(output)
+    if not target.is_absolute() or target.suffix.lower() != ".png":
+        raise ValueError("PNG 输出位置应为以 .png 结尾的绝对路径")
+    from mod_editor.documents import linked
+    if linked(target) or (target.exists() and not overwrite):
+        raise ValueError("PNG 输出文件已存在或是链接")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with NamedTemporaryFile(dir=target.parent,prefix=".ha-render-",delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write(png)
+        if linked(target):
+            raise ValueError("PNG 输出不能是链接")
+        if overwrite:
+            os.replace(temporary,target)
+        elif os.name == "nt":
+            temporary.rename(target)
+        else:
+            os.link(temporary,target)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+    return str(target)
+
+
+def stamp(folder, *, models):
+    from mod_editor.documents import _pack_roots
+    from structure_preview.scene import GAME_ROOT
+    packs = [item[0] for item in _pack_roots(folder)]
+    packs += [GAME_ROOT/"vanilla_netease",GAME_ROOT/"vanilla",GAME_ROOT/"vanilla_base"]
+    result = []
+    for pack in packs:
+        for directory in ("textures","models","entity","render_controllers","materials","animations","blocks","netease_blocks"):
+            if directory not in ("textures","blocks","netease_blocks") and not models:
+                continue
+            base = pack/directory
+            for parent, folders, files in os.walk(base, followlinks=False):
+                for name in sorted(files):
+                    p = Path(parent)/name
+                    try:
+                        stat = p.stat()
+                    except FileNotFoundError:
+                        continue
+                    result.append((str(p),stat.st_mtime_ns,stat.st_size))
+        p = pack/"blocks.json"
+        if p.is_file():
+            info = p.stat()
+            result.append((str(p),info.st_mtime_ns,info.st_size))
+    return sha256(repr(result).encode()).digest()
+
+
+def render_file(project, args, document=None, edit=None):
+    if edit is None:
+        document, edit = open_edit(project, args.get("path"))
+    from structure_preview.render import render_image
+    from structure_preview.scene import create_scene
+    output = args.get("output")
+    inline = boolean(args,"inline",True)
+    overwrite = boolean(args,"overwrite")
+    if not inline and output is None:
+        raise ValueError("请选择返回图片或提供 PNG 输出位置")
+    view = args.get("view","isometric")
+    if view not in VIEWS:
+        raise ValueError("未知渲染视角")
+    width = number(args.get("width",960),"width",64,2048)
+    height = number(args.get("height",720),"height",64,2048)
+    options = {key:boolean(args,key,key in ("lighting","render_custom_models"))
+               for key in ("show_grid","show_bounds","ambient_occlusion","lighting","transparent_background",
+                           "render_custom_models","render_entities")}
+    for key in ("yaw","pitch","animation_time"):
+        if key not in args:
+            continue
+        value = args[key]
+        if type(value) not in (int,float) or not isfinite(value):
+            raise ValueError(f"{key} 应为有限数字")
+        options[key] = value
+    if not -90 <= options.get("pitch",0) <= 90:
+        raise ValueError("pitch 应在 -90 到 90 度之间")
+    if options.get("animation_time",0) < 0:
+        raise ValueError("animation_time 不得小于零")
+    overrides = args.get("texture_overrides",{})
+    if not isinstance(overrides,dict) or any(not isinstance(value,str) for value in overrides.values()):
+        raise ValueError("texture_overrides 应为方块标识到贴图路径的对象")
+    hidden = args.get("hidden_blocks",[])
+    if not isinstance(hidden,list):
+        raise ValueError("hidden_blocks 应为方块标识数组")
+    hidden = {block_id(item) for item in hidden}
+    low, high = render_bounds(edit,args)
+    digest = revision(document) if document else None
+    cache_key = None
+    if digest and document.root is edit.root and not args.get("_session_preview"):
+        folder = Path(project.folder)
+        assets = stamp(folder,models=options["render_custom_models"] or options["render_entities"])
+        cache_key = (str(folder),digest, assets,view,width,height,low,high,tuple(sorted(hidden)),
+                     tuple(sorted(options.items())),tuple(sorted(overrides.items())))
+    if cache_key is not None and cache_key in CACHE:
+        metadata,png = CACHE[cache_key]
+        CACHE.move_to_end(cache_key)
+    else:
+        structure = visible_structure(edit,low,high,hidden)
+        scene = create_scene(structure,Path(project.folder),render_custom_models=options["render_custom_models"],
+                             entities=edit.entities if options["render_entities"] else (), animation_time=options.get("animation_time",0),
+                             texture_overrides=overrides, ambient_occlusion=options["ambient_occlusion"])
+        image = render_image(scene,view,width,height,**{key:options[key] for key in
+            ("yaw","pitch","show_grid","show_bounds","lighting","transparent_background") if key in options})
+        png = image_bytes(image)
+        metadata = {"format":"png","view":view,"width":image.width,"height":image.height,"blocks":scene.count,
+                    "from":low,"to":high,"missing_textures":sorted(scene.materials.missing),
+                    "warnings":scene.warnings}
+        if cache_key is not None and len(png) <= CACHE_BYTES:
+            CACHE[cache_key] = metadata,png
+            while len(CACHE) > 12 or sum(len(item[1]) for item in CACHE.values()) > CACHE_BYTES:
+                CACHE.popitem(last=False)
+    result = {"path":args.get("path"), **metadata}
+    if output is not None:
+        result["output"] = save_png(output,png,overwrite)
+    if inline:
+        result["image_png"] = png
+    return result
+
+
+def render_layout(project,args):
+    edit,overlaps = combine(project,args,overlap=boolean(args,"check_overlap"))
+    connections = []
+    if routes := args.get("routes"):
+        from structure_preview.inspection import layout_routes
+        if not isinstance(routes,list) or len(routes)>32:
+            raise ValueError("routes 应为包含至多 32 对起点和终点的数组")
+        connections = layout_routes(edit,routes)
+    return {**render_file(project,args,edit=edit),"overlaps":overlaps,"routes":connections}
+
+
+def render_batch(project,args):
+    items = args.get("items")
+    if not isinstance(items,list) or not 1 <= len(items) <= 12:
+        raise ValueError("items 应包含 1 到 12 项渲染")
+    results,images = [], []
+    for index,item in enumerate(items):
+        try:
+            if not isinstance(item,dict):
+                raise ValueError("渲染参数应为对象")
+            result = render_file(project,item)
+            if png := result.pop("image_png",None):
+                result["image_index"] = len(images)
+                images.append(png)
+            results.append(result)
+        except (ValueError,OSError) as error:
+            results.append({"index":index,"error":str(error)})
+    return {"results":results,"images_png":images}

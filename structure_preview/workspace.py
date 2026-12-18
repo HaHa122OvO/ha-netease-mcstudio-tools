@@ -5,14 +5,13 @@ from threading import Thread
 import tkinter as tk
 from tkinter import filedialog, ttk
 
-from PIL import Image, ImageDraw, ImageTk
+from PIL import Image, ImageTk
 
 from bedrock_ui.collections import ScrollList
 from bedrock_ui.dialogs import CenteredDialog, messagebox
 from bedrock_ui.theme import BG, CARD, FIELD, FONT, INK, MUTED
 from bedrock_ui.widgets import button, dropdown, text_input
 from desktop_tools.project_file_backup import backup_project_file, list_project_file_backups, restore_project_file
-from json_ui_editor.layout import preview_font
 from json_ui_editor.model import safe_files
 from mod_editor.documents import _pack_roots
 
@@ -20,9 +19,9 @@ from .nbt import read_structure
 from .snbt import BlockEntitySource, StructureSource
 from .source_dialog import StructureSourceDialog
 from .scene import DIRECTIONS, create_scene
+from .render import VIEWS, view_sheet
 from .viewport import StructureViewport
 
-VIEWS = (("正视 · 南", (0, 0)), ("左视 · 西", (270, 0)), ("俯视 · 北朝上", (0, 90)))
 FACES = ("东", "西", "顶", "底", "南", "北")
 SECTIONS = ("完整结构", "掀屋顶 · Y", "切东侧 · X", "切南侧 · Z")
 SECTION_AXES = dict(zip(SECTIONS[1:], (1, 0, 2)))
@@ -417,13 +416,7 @@ class StructureEditor(tk.Frame):
             return
         try:
             if sheet:
-                views = [self.viewport.snapshot(angles) for _, angles in VIEWS]
-                w, h = views[0].size
-                target = Image.new("RGBA", (3 * w, h + 35), "#262a2d")
-                draw = ImageDraw.Draw(target)
-                for index, ((title, _), image) in enumerate(zip(VIEWS, views)):
-                    target.paste(image, (index*w, 35))
-                    draw.text((index*w + 12, 7), title, font=preview_font(18), fill="#ffffff")
+                target = view_sheet([self.viewport.snapshot(angles) for _, angles in VIEWS])
             else:
                 target = self.viewport.snapshot()
             target.save(filename, format="PNG")

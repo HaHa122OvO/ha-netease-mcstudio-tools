@@ -44,7 +44,7 @@ def graphics_api():
         ("glDepthMask", None, c.c_ubyte),
         ("glClipPlane", None, uint, c.POINTER(double)),
         ("glMatrixMode", None, uint), ("glLoadIdentity", None),
-        ("glOrtho", None, *([double] * 6)),
+        ("glOrtho", None, *([double] * 6)), ("glFrustum", None, *([double] * 6)),
         ("glMultMatrixf", None, c.POINTER(floating)), ("glTranslatef", None, floating, floating, floating),
         ("glColor3f", None, floating, floating, floating),
         ("glBindTexture", None, uint, uint), ("glGenTextures", None, integer, c.POINTER(uint)),
@@ -68,7 +68,7 @@ class Surface:
         self.hwnd = hwnd
         self.context = None
         self.dc = self.user.GetDC(hwnd)
-        fmt = PixelFormat(size=c.sizeof(PixelFormat), version=1, flags=0x25, color_bits=24, depth_bits=24)
+        fmt = PixelFormat(size=c.sizeof(PixelFormat), version=1, flags=0x25, color_bits=32, alpha_bits=8, depth_bits=24)
         pixel = self.gdi.ChoosePixelFormat(self.dc, c.byref(fmt)) if self.dc else 0
         if not pixel or not self.gdi.SetPixelFormat(self.dc, pixel, c.byref(fmt)):
             self.close()
@@ -98,7 +98,10 @@ class Surface:
         self.transparent.clear()
         self.centers.clear()
         for name, image in scene.materials.images.items():
-            if any(key in name[0].lower() for key in ("glass", "water", "ice", "slime", "honey")):
+            if image.getchannel("A").getextrema() != (255, 255) and (
+                any(key in name[0].lower() for key in ("glass","water","ice","slime","honey"))
+                or len(image.getchannel("A").getcolors(3) or ()) != 2
+            ):
                 self.transparent.add(name)
             texture = c.c_uint()
             self.gl.glGenTextures(1, c.byref(texture))
@@ -128,15 +131,138 @@ class Surface:
             self.dc = None
 
 
-class StructureViewport(tk.Frame):
+class StructureRenderer:
+    "Drawing and pixel readback for both the editor and the export window."
+
+    def __init__(self, scene=None, surface=None):
+        self.scene, self.surface = scene, surface
+        self.section, self.section_batches = None, {}
+        self.zoom = 1.0
+        self.perspective = self.transparent_background = self.show_grid = self.show_bounds = False
+        self.lighting = True
+
+    def capture(self, width, height, angles, zoom=1.0, pan=(0.0, 0.0)):
+        self.paint(width, height, *angles, zoom, pan)
+        pixels = c.create_string_buffer(width * height * 4)
+        self.surface.gl.glReadPixels(0, 0, width, height, 0x1908, 0x1401, pixels)
+        return Image.frombytes("RGBA", (width, height), pixels.raw).transpose(Image.Transpose.FLIP_TOP_BOTTOM)
+
+    def scale(self, width, height, zoom=None):
+        low, high = self.scene.bounds
+        diameter = sqrt(sum((a-b)**2 for a, b in zip(low, high)))
+        return max(1e-6, diameter * 0.58 / (min(width, height)/2) / (zoom if zoom is not None else self.zoom))
+
+    def paint(self, width, height, yaw, pitch, zoom, pan, selection=None):
+        width, height = max(1, width), max(1, height)
+        self.surface.activate()
+        gl = self.surface.gl
+        gl.glViewport(0, 0, width, height)
+        gl.glClearColor(0,0,0,0) if self.transparent_background else gl.glClearColor(0.145,0.165,0.175,1)
+        gl.glClear(0x4100)
+        scale = self.scale(width, height, zoom)
+        px, py = width * scale/2, height * scale/2
+        gx, gy = pan
+        depth = sum(self.scene.structure.size) + 100
+        gl.glMatrixMode(0x1701)
+        gl.glLoadIdentity()
+        distance = max(1.0, 2.8*min(px,py))
+        if self.perspective:
+            gl.glFrustum((-px-gx)/distance,(px-gx)/distance,(-py-gy)/distance,(py-gy)/distance,1,depth*4)
+        else:
+            gl.glOrtho(-px-gx,px-gx,-py-gy,py-gy,-depth,depth)
+
+        gl.glMatrixMode(0x1700)
+        gl.glLoadIdentity()
+        if self.perspective:
+            gl.glTranslatef(0,0,-distance)
+        right, up, toward = camera_axes(yaw, pitch)
+        matrix = [value for i in range(3) for value in (right[i], up[i], toward[i], 0)] + [0, 0, 0, 1]
+        gl.glMultMatrixf((c.c_float * 16)(*matrix))
+        low, high = self.scene.bounds
+        gl.glTranslatef(*(-(a+b)/2 for a, b in zip(low, high)))
+        if self.section:
+            axis, coordinate = self.section
+            plane = (c.c_double * 4)(0, 0, 0, coordinate + 0.00001)
+            plane[axis] = -1
+            gl.glClipPlane(0x3000, plane)
+            gl.glEnable(0x3000)
+        for key, vertices in self.scene.batches.items():
+            if key[0] not in self.surface.transparent:
+                self.draw_batch(key, vertices)
+        if self.surface.centers:
+            gl.glEnable(0x0BE2)
+            gl.glDepthMask(False)
+            for key in sorted(self.surface.centers, key=lambda key: dot(toward, self.surface.centers[key])):
+                self.draw_batch(key, self.scene.batches[key])
+            gl.glDepthMask(True)
+            gl.glDisable(0x0BE2)
+        for key, vertices in self.section_batches.items():
+            self.draw_batch(key, vertices)
+        gl.glDisable(0x3000)
+        gl.glDisable(0x0DE1)
+        if self.show_grid or self.show_bounds:
+            self.guides()
+        if selection is not None:
+            self.outline(selection)
+
+    def guides(self):
+        gl = self.surface.gl
+        sx,sy,sz = self.scene.structure.size
+        gl.glDisableClientState(0x8074)
+        gl.glDisableClientState(0x8078)
+        gl.glColor3f(0.48,0.56,0.62)
+        gl.glLineWidth(1.0)
+        if self.show_grid:
+            gl.glBegin(0x0001)
+            for x in range(0,sx+1,max(1,sx//64)):
+                gl.glVertex3f(x,-0.015,0)
+                gl.glVertex3f(x,-0.015,sz)
+            for z in range(0,sz+1,max(1,sz//64)):
+                gl.glVertex3f(0,-0.015,z)
+                gl.glVertex3f(sx,-0.015,z)
+            gl.glEnd()
+        if self.show_bounds:
+            for side in range(6):
+                gl.glBegin(0x0002)
+                for coordinate in face_vertices((0,0,0,sx,sy,sz),side):
+                    gl.glVertex3f(*coordinate)
+                gl.glEnd()
+
+
+    def draw_batch(self, key, vertices):
+        name, side = key
+        gl = self.surface.gl
+        if name:
+            gl.glEnable(0x0DE1)
+            gl.glBindTexture(0x0DE1, self.surface.textures[name])
+            tone = SHADES[side%6] * (1-0.09*(side//6)) if self.lighting and len(name)==2 else 1.0
+            gl.glColor3f(tone, tone, tone)
+        else:
+            gl.glDisable(0x0DE1)
+            gl.glColor3f(0.52, 0.40, 0.55)
+        gl.glInterleavedArrays(0x2A27, 0, vertices.buffer_info()[0])
+        gl.glDrawArrays(0x0007, 0, len(vertices)//5)
+
+    def outline(self, selection):
+        gl = self.surface.gl
+        gl.glDisable(0x0B71)
+        gl.glColor3f(0.7, 1.0, 0.8)
+        gl.glLineWidth(1.7)
+        for side in range(6):
+            gl.glBegin(0x0002)
+            for coordinate in face_vertices((-0.01, -0.01, -0.01, 1.01, 1.01, 1.01), side):
+                gl.glVertex3f(*(a+b for a,b in zip(coordinate, selection)))
+            gl.glEnd()
+        gl.glEnable(0x0B71)
+
+class StructureViewport(tk.Frame, StructureRenderer):
     "正交 3D 视口，支持绕模型转动、平移、缩放及方块拾取。"
 
     def __init__(self, owner, selected, failure):
         super().__init__(owner, bg="#232829", width=550, height=450)
+        StructureRenderer.__init__(self)
         self.selected_callback, self.failure = selected, failure
-        self.scene = self.surface = self.job = self.drag = self.selection = None
-        self.section = None
-        self.section_batches = {}
+        self.job = self.drag = self.selection = None
         self.broken = False
         self.yaw, self.pitch = 38, 30
         self.zoom, self.pan = 1.0, (0.0, 0.0)
@@ -179,11 +305,6 @@ class StructureViewport(tk.Frame):
         self.zoom, self.pan = 1.0, (0.0, 0.0)
         self.schedule()
 
-    def scale(self, width, height, zoom=None):
-        low, high = self.scene.bounds
-        diameter = sqrt(sum((a-b)**2 for a, b in zip(low, high)))
-        return max(1e-6, diameter * 0.58 / (min(width, height)/2) / (zoom if zoom is not None else self.zoom))
-
     def schedule(self, _event=None):
         if self.job is None and self.scene and not self.broken and self.winfo_ismapped():
             self.job = self.after(15, self.redraw)
@@ -201,76 +322,6 @@ class StructureViewport(tk.Frame):
         except (OSError, ValueError, c.ArgumentError) as error:
             self.broken = True
             self.failure(str(error))
-
-    def paint(self, width, height, yaw, pitch, zoom, pan, selection=None):
-        width, height = max(1, width), max(1, height)
-        self.surface.activate()
-        gl = self.surface.gl
-        gl.glViewport(0, 0, width, height)
-        gl.glClearColor(0.145, 0.165, 0.175, 1)
-        gl.glClear(0x4100)
-        scale = self.scale(width, height, zoom)
-        px, py = width * scale/2, height * scale/2
-        gx, gy = pan
-        depth = sum(self.scene.structure.size) + 100
-        gl.glMatrixMode(0x1701)
-        gl.glLoadIdentity()
-        gl.glOrtho(-px-gx, px-gx, -py-gy, py-gy, -depth, depth)
-        gl.glMatrixMode(0x1700)
-        gl.glLoadIdentity()
-        right, up, toward = camera_axes(yaw, pitch)
-        matrix = [value for i in range(3) for value in (right[i], up[i], toward[i], 0)] + [0, 0, 0, 1]
-        gl.glMultMatrixf((c.c_float * 16)(*matrix))
-        low, high = self.scene.bounds
-        gl.glTranslatef(*(-(a+b)/2 for a, b in zip(low, high)))
-        if self.section:
-            axis, coordinate = self.section
-            plane = (c.c_double * 4)(0, 0, 0, coordinate + 0.00001)
-            plane[axis] = -1
-            gl.glClipPlane(0x3000, plane)
-            gl.glEnable(0x3000)
-        for key, vertices in self.scene.batches.items():
-            if key[0] not in self.surface.transparent:
-                self.draw_batch(key, vertices)
-        if self.surface.centers:
-            gl.glEnable(0x0BE2)
-            gl.glDepthMask(False)
-            for key in sorted(self.surface.centers, key=lambda key: dot(toward, self.surface.centers[key])):
-                self.draw_batch(key, self.scene.batches[key])
-            gl.glDepthMask(True)
-            gl.glDisable(0x0BE2)
-        for key, vertices in self.section_batches.items():
-            self.draw_batch(key, vertices)
-        gl.glDisable(0x3000)
-        gl.glDisable(0x0DE1)
-        if selection is not None:
-            self.outline(selection)
-
-    def draw_batch(self, key, vertices):
-        name, side = key
-        gl = self.surface.gl
-        if name:
-            gl.glEnable(0x0DE1)
-            gl.glBindTexture(0x0DE1, self.surface.textures[name])
-            tone = SHADES[side]
-            gl.glColor3f(tone, tone, tone)
-        else:
-            gl.glDisable(0x0DE1)
-            gl.glColor3f(0.52, 0.40, 0.55)
-        gl.glInterleavedArrays(0x2A27, 0, vertices.buffer_info()[0])
-        gl.glDrawArrays(0x0007, 0, len(vertices)//5)
-
-    def outline(self, selection):
-        gl = self.surface.gl
-        gl.glDisable(0x0B71)
-        gl.glColor3f(0.7, 1.0, 0.8)
-        gl.glLineWidth(1.7)
-        for side in range(6):
-            gl.glBegin(0x0002)
-            for coordinate in face_vertices((-0.01, -0.01, -0.01, 1.01, 1.01, 1.01), side):
-                gl.glVertex3f(*(a+b for a,b in zip(coordinate, selection)))
-            gl.glEnd()
-        gl.glEnable(0x0B71)
 
     def start_drag(self, event):
         if self.scene is None:
@@ -328,11 +379,10 @@ class StructureViewport(tk.Frame):
             angles, zoom, pan = (self.yaw, self.pitch), self.zoom, self.pan
         else:
             zoom, pan = 1.0, (0, 0)
-        self.paint(width, height, *angles, zoom, pan)
-        pixels = c.create_string_buffer(width * height * 4)
-        self.surface.gl.glReadPixels(0, 0, width, height, 0x1908, 0x1401, pixels)
+        image = self.capture(width, height, angles, zoom, pan)
         self.schedule()
-        return Image.frombytes("RGBA", (width, height), pixels.raw).transpose(Image.Transpose.FLIP_TOP_BOTTOM)
+        return image
+
 
     def destroy_surface(self, event):
         if event.widget is self:

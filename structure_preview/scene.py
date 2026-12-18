@@ -32,8 +32,19 @@ def json_file(path):
     return value if isinstance(value, dict) else {}
 
 
-@lru_cache(maxsize=12)
+def file_stamp(path):
+    if not path.is_file() or linked(path):
+        return None
+    info = path.stat()
+    return info.st_size, info.st_mtime_ns
+
+
 def atlas(pack):
+    return read_atlas(pack, file_stamp(pack/"blocks.json"), file_stamp(pack/"textures"/"terrain_texture.json"))
+
+
+@lru_cache(maxsize=12)
+def read_atlas(pack, block_revision, texture_revision):
     table = json_file(pack / "textures" / "terrain_texture.json").get("texture_data")
     blocks = json_file(pack / "blocks.json")
     return table if isinstance(table, dict) else {}, blocks
@@ -48,7 +59,7 @@ def texture_name(item, index=0):
 
 
 @lru_cache(maxsize=384)
-def load_tile(path, tint):
+def load_tile(path, tint, revision):
     with Image.open(path) as loaded:
         if loaded.width * loaded.height > 4_194_304:
             raise ValueError("方块材质贴图过大")
@@ -145,7 +156,7 @@ class Materials:
                 material = (path.as_posix(), tint)
                 if material not in self.images:
                     try:
-                        self.images[material] = load_tile(path, tint)
+                        self.images[material] = load_tile(path, tint, file_stamp(path))
                     except (OSError, ValueError, Image.DecompressionBombError):
                         continue
                     self.labels[material] = path.relative_to(next(pack for pack in self.packs if path.is_relative_to(pack))).as_posix()
@@ -236,17 +247,26 @@ class Scene:
     count: int
     indices: array
     opaque: tuple
+    warnings: tuple = ()
 
 
-def create_scene(structure, project_folder):
+def create_scene(structure, project_folder, *, render_custom_models=False, entities=(), animation_time=0,
+                 texture_overrides=None, ambient_occlusion=False):
     packs = tuple(_pack_roots(project_folder))
     materials = Materials([path for path, side in packs if side == "resource_packs"],
                           [path for path, side in packs if side == "behavior_packs"])
+    models = None
+    if (render_custom_models and any(not item.name.startswith("minecraft:") for item in structure.palette)) or entities:
+        from .models import StaticModels, project_models
+        models = StaticModels(project_models(project_folder), materials, animation_time, texture_overrides)
+    geometry = [models.block(item) if models and render_custom_models and not item.name.startswith("minecraft:") else ()
+                for item in structure.palette]
     boxes = [shape(item) for item in structure.palette]
     faces = [materials.block_faces(item) if boxes[i] else () for i, item in enumerate(structure.palette)]
     opaque = [geometry == (CUBE,) and not any(word in block.name for word in (
         "glass", "leaves", "ice", "water", "slime", "honey"))
         for block, geometry in zip(structure.palette, boxes)]
+    opaque = [flag and not model for flag,model in zip(opaque,geometry)]
     ids = array("i", structure.primary)
     count = 0
     minimum, maximum = list(structure.size), [0, 0, 0]
@@ -264,12 +284,31 @@ def create_scene(structure, project_folder):
         for axis, coord in enumerate(position):
             minimum[axis] = min(minimum[axis], coord)
             maximum[axis] = max(maximum[axis], coord + 1)
+        if geometry[index]:
+            for material, side, vertices in geometry[index]:
+                for u,v,x,y,z in vertices:
+                    vertex = (x+position[0],y+position[1],z+position[2])
+                    batches[(material,side)].extend((u,v,*vertex))
+                    for axis,coord in enumerate(vertex):
+                        minimum[axis] = min(minimum[axis],coord)
+                        maximum[axis] = max(maximum[axis],coord)
+                face_count += 1
+            if face_count > MAX_FACES:
+                raise ValueError("结构可见面超过预览上限，请分段查看")
+            continue
         for side, normal in enumerate(NORMALS):
             neighbor = structure.index(tuple(a + b for a, b in zip(position, normal)))
             adjacent = ids[neighbor] if neighbor >= 0 else -1
             if adjacent >= 0 and boxes[index] == (CUBE,) and (opaque[adjacent] or index == adjacent):
                 continue
-            group = batches[(faces[index][side], side)]
+            occlusion = 0
+            if ambient_occlusion:
+                for direction in NORMALS:
+                    if dot(normal,direction):
+                        continue
+                    sample = structure.index(tuple(a+b+c for a,b,c in zip(position,normal,direction)))
+                    occlusion += int(sample >= 0 and ids[sample] >= 0 and opaque[ids[sample]])
+            group = batches[(faces[index][side], side+6*occlusion)]
             for box in boxes[index]:
                 for vertex in face_vertices(box, side):
                     u, v = uv_of(vertex, side)
@@ -277,9 +316,32 @@ def create_scene(structure, project_folder):
                 face_count += 1
             if face_count > MAX_FACES:
                 raise ValueError("结构可见面超过预览上限，请分段查看")
-    if not count:
-        raise ValueError("结构内没有可预览的方块")
-    return Scene(structure, dict(batches), materials, faces, (tuple(minimum), tuple(maximum)), count, ids, tuple(opaque))
+    if entities and models:
+        for entry in entities:
+            name = entry.get("identifier", entry.get("id"))
+            pos = entry.get("Pos")
+            if not isinstance(name,str) or not hasattr(pos,"values") or len(pos.values)!=3:
+                continue
+            position = tuple(a-b for a,b in zip(pos.values,structure.origin))
+            if not all(0 <= p < n for p,n in zip(position,structure.size)):
+                continue
+            rotation = entry.get("Rotation")
+            yaw = rotation.values[0] if hasattr(rotation,"values") and rotation.values else 0
+            for material,side,vertices in models.entity(name,yaw):
+                for u,v,x,y,z in vertices:
+                    vertex = (x+position[0]-0.5,y+position[1],z+position[2]-0.5)
+                    batches[(material,side)].extend((u,v,*vertex))
+                    for axis,coord in enumerate(vertex):
+                        minimum[axis] = min(minimum[axis],coord)
+                        maximum[axis] = max(maximum[axis],coord)
+                face_count += 1
+                if face_count > MAX_FACES:
+                    raise ValueError("结构可见面超过预览上限，请分段查看")
+    if not face_count:
+        minimum,maximum = (0,0,0), structure.size
+    return Scene(structure, dict(batches), materials, faces, (tuple(minimum), tuple(maximum)), count, ids,
+                 tuple(opaque), tuple(sorted(models.warnings)) if models else ())
+
 
 
 def section_faces(scene, axis, coordinate):
