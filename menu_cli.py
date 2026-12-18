@@ -11,6 +11,7 @@ from game_testing.launcher import PYCHARM_PORT, find_project, launch_project_tes
 from work_library.library import export_project, locate_download, resolve_download, scan_projects
 from desktop_tools.python_test import execute_local_python
 from work_library.python_packages import complete_python_packages
+from desktop_tools.structure_tools import CLI_TOOLS as STRUCTURE_CLI, VIEWS, add_cli as add_structure_cli, cli_invoke
 from desktop_tools.project_file_backup import backup_project_file, list_project_file_backups, restore_project_file
 from desktop_tools.project_files import list_project_file_categories, list_project_files, project_text, write_project_text
 
@@ -67,6 +68,34 @@ def main(argv=None):
     write_file.add_argument("source", type=Path, help="UTF-8 文本文件")
     write_file.add_argument("--revision")
     write_file.add_argument("--position", type=int, nargs=3, metavar=("X", "Y", "Z"))
+    structure_read = file_actions.add_parser("structure-read", help="读取 .mcstructure 的 JSON 内容")
+    structure_write = file_actions.add_parser("structure-write", help="用 JSON 或批量操作写回 .mcstructure")
+    structure_create = file_actions.add_parser("structure-create", help="用 JSON 或尺寸新建 .mcstructure")
+    structure_render = file_actions.add_parser("structure-render", help="将 .mcstructure 渲染为 PNG")
+    for selector in (structure_read, structure_write, structure_create, structure_render):
+        selector.add_argument("project")
+        selector.add_argument("path")
+        selector.add_argument("--params", type=Path, help="从 UTF-8 JSON 文件读取附加参数")
+    for selector in (structure_read, structure_write):
+        selector.add_argument("--position", type=int, nargs=3, metavar=("X", "Y", "Z"))
+    for selector in (structure_write, structure_create):
+        selector.add_argument("source", type=Path, nargs="?", help="含结构 NBT 数据的 UTF-8 JSON 文件")
+    structure_read.add_argument("--metadata", action="store_true", help="附带文件版本和结构元数据")
+    structure_read.add_argument("--offset", type=int)
+    structure_read.add_argument("--limit", type=int)
+    structure_read.add_argument("--palette-only", action="store_true", default=None)
+    structure_write.add_argument("--revision")
+    structure_create.add_argument("--root-name")
+    structure_create.add_argument("--size", type=int, nargs=3, metavar=("X", "Y", "Z"))
+    structure_create.add_argument("--fill")
+    structure_render.add_argument("output", type=Path)
+    structure_render.add_argument("--view", choices=VIEWS)
+    structure_render.add_argument("--width", type=int)
+    structure_render.add_argument("--height", type=int)
+    structure_render.add_argument("--yaw", type=float)
+    structure_render.add_argument("--pitch", type=float)
+    structure_render.add_argument("--overwrite", action="store_true", default=None)
+    add_structure_cli(file_actions)
     backup_file = file_actions.add_parser("backup", help="按原始字节备份作品内的文件")
     backup_file.add_argument("project")
     backup_file.add_argument("path")
@@ -99,6 +128,10 @@ def main(argv=None):
                                              result.get("status") in ("failed", "cancelled")):
                 return 1
             return
+        if args.command == "files" and args.file_action in STRUCTURE_CLI and Path(args.project).is_absolute():
+            from types import SimpleNamespace
+            print(json.dumps(cli_invoke(SimpleNamespace(folder=Path(args.project)), args), ensure_ascii=False, indent=2))
+            return
         location = resolve_download(args.download) if args.download else locate_download()
         if not location:
             raise ValueError("找不到 MCStudioDownload，请使用 --download 指定")
@@ -128,7 +161,9 @@ def main(argv=None):
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return int(bool(result["errors"]))
         if args.command == "files":
-            if args.file_action == "list":
+            if args.file_action in STRUCTURE_CLI:
+                result = cli_invoke(project,args)
+            elif args.file_action == "list":
                 result = list_project_files(project, args.kind)
             elif args.file_action == "backup":
                 result = backup_project_file(project, args.path, args.revision)

@@ -1,5 +1,6 @@
 "本机 Streamable HTTP MCP 服务"
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from base64 import b64encode
 import hmac
 import json
 from pathlib import Path
@@ -14,6 +15,8 @@ from desktop_tools.python_test import execute_local_python
 from work_library.python_packages import complete_python_packages
 from desktop_tools.project_file_backup import backup_project_file, list_project_file_backups, restore_project_file
 from desktop_tools.project_files import list_project_file_categories, list_project_files, project_text, write_project_text
+
+from desktop_tools.structure_tools import MCP_TOOLS as STRUCTURE_TOOL_NAMES, TOOLS as STRUCTURE_TOOLS, invoke as call_structure_tool
 
 PORT = 8765
 VERSION = "2025-06-18"
@@ -95,7 +98,7 @@ TOOLS = (
      "inputSchema": {"type": "object", "properties": {"session_id": {"type": "string"},
                      "side": {"enum": ["client", "server"]}, "code": {"type": "string", "maxLength": 32768}},
                      "required": ["session_id", "side", "code"]}},
-) + PROJECT_FILE_TOOLS + EXTRA_GAME_TOOLS + PERFORMANCE_TOOLS + PORTAL_TOOLS
+) + STRUCTURE_TOOLS + PROJECT_FILE_TOOLS + EXTRA_GAME_TOOLS + PERFORMANCE_TOOLS + PORTAL_TOOLS
 
 
 def project_info(project):
@@ -174,8 +177,15 @@ class Handler(BaseHTTPRequestHandler):
             response["result"] = {"tools": TOOLS}
         elif method == "tools/call":
             try:
-                value = self.call_tool(params.get("name"), params.get("arguments", {}))
-                response["result"] = {"content": [{"type": "text", "text": json.dumps(value, ensure_ascii=False)}]}
+                name = params.get("name")
+                value = self.call_tool(name, params.get("arguments", {}))
+                images = value.pop("images_png", []) if isinstance(value, dict) else []
+                if isinstance(value, dict) and (png := value.pop("image_png", None)) is not None:
+                    images.append(png)
+                content = [{"type": "text", "text": json.dumps(value, ensure_ascii=False)}]
+                for png in images:
+                    content.append({"type": "image", "data": b64encode(png).decode("ascii"), "mimeType": "image/png"})
+                response["result"] = {"content": content}
             except ValueError as error:
                 response["result"] = {"isError": True, "content": [{"type": "text", "text": str(error)}]}
         else:
@@ -229,10 +239,15 @@ class Handler(BaseHTTPRequestHandler):
             query = query.casefold()
             return [project_info(p) for p in projects
                     if query in p.name.casefold() or query in p.folder.name.casefold()]
-        if name in ("get_project", "preview_export") or name in PROJECT_FILE_NAMES:
+        if name in ("get_project", "preview_export") or name in PROJECT_FILE_NAMES or name in STRUCTURE_TOOL_NAMES:
             matches = [p for p in projects if p.folder.name == args.get("id")]
             if len(matches) != 1:
                 raise ValueError("未找到唯一匹配的项目 ID")
+            if name in STRUCTURE_TOOL_NAMES:
+                try:
+                    return call_structure_tool(matches[0], name, args)
+                except OSError as error:
+                    raise ValueError(str(error)) from error
             if name in PROJECT_FILE_NAMES:
                 try:
                     if name == "complete_python_packages":
