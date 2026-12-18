@@ -1,4 +1,5 @@
 "同一 EXE 的本地测试命令，复用菜单运行中的 MCP 会话"
+from argparse import BooleanOptionalAction
 from http.client import HTTPConnection
 import json
 from pathlib import Path
@@ -9,15 +10,22 @@ from performance.commands import CAPTURES, PERFORMANCE_ACTIONS, PERFORMANCE_RESU
 from work_library.library import STATE
 
 
+def add_launch_source(parser):
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("project", nargs="?", metavar="PROJECT_ID")
+    source.add_argument("--source", type=Path, help="本机地图 ZIP、MCWORLD 或文件夹路径")
+    parser.add_argument("--debug", action=BooleanOptionalAction, default=None,
+                        help="启用本地调试，外部地图默认关闭")
+
+
 def add_game_commands(commands):
     game = commands.add_parser("game", help="通过已打开的菜单启动和调试游戏测试")
     actions = game.add_subparsers(dest="game_command", required=True)
     launch = actions.add_parser("launch", help="启动由菜单管理的游戏测试")
-    launch.add_argument("project", metavar="PROJECT_ID")
+    add_launch_source(launch)
     launch.add_argument("--addon", action="append", default=[], metavar="PROJECT_ID",
                         help="地图或附加包测试额外加载的附加包 ID，可重复使用")
     launch.add_argument("--player", default="Developer")
-    launch.add_argument("--no-debug", action="store_true")
     launch.add_argument("--world-options", type=Path)
     actions.add_parser("list", help="列出菜单管理的游戏测试")
     actions.add_parser("current", help="显示当前正在运行的最近测试")
@@ -126,9 +134,11 @@ def run_game_command(args):
         raise ValueError("请先打开菜单并启用本机 MCP")
     if args.game_command == "launch":
         options = json.loads(args.world_options.read_text(encoding="utf-8-sig")) if args.world_options else None
-        return call_menu_tool(token, "launch_game_test", {"id": args.project, "addon_ids": args.addon,
-                                                         "player": args.player, "debug": not args.no_debug,
-                                                         "world_options": options})
+        target = {"source": str(args.source.absolute())} if args.source is not None else {"id": args.project}
+        arguments = dict(target, addon_ids=args.addon, player=args.player, world_options=options)
+        if args.debug is not None:
+            arguments["debug"] = args.debug
+        return call_menu_tool(token, "launch_game_test", arguments)
     if args.game_command in ("list", "current"):
         name = "list_game_tests" if args.game_command == "list" else "get_current_game_test"
         return call_menu_tool(token, name, {})

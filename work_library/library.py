@@ -25,13 +25,15 @@ from fissix.pgen2.parse import ParseError
 from fissix.pgen2.tokenize import TokenError
 
 from PIL import Image, ImageOps, ImageTk
-from work_library.addon_config import AddonConfigDialog
+from work_library.addon_config import AddonConfigDialog, is_map_save, save_addon_configuration
 from work_library.map_pack_import import ImportWindow, discover_packs, linked, project_pack_roots, skipped_entries
-from bedrock_ui.dialogs import CenteredDialog, filedialog, messagebox, simpledialog
+from bedrock_ui.dialogs import CenteredDialog, ask_text, filedialog, messagebox, simpledialog
 from game_testing.launcher import GameTestDialog, find_game_versions
+from game_testing.map_source import open_test_map
 from work_library.recycle_project import recycle_project
-from work_library.export_source import strip_python_source
+from work_library.export_source import PythonCleanup, captures_docstrings, strip_python_source
 from work_library.python_packages import complete_python_packages
+from bedrock_ui.collections import CheckList
 from bedrock_ui.navigation import PageNavigation, SearchField
 from bedrock_ui.skin import PixelMenu, icon_tooltip, skin_for, texture_frame
 from bedrock_ui.widgets import button as menu_button, dropdown, progress, toggle
@@ -167,9 +169,17 @@ def placeholder_cover(size, kind, skin):
 def read_project(folder, label):
     config = read_json(folder / "work.mcscfg")
     studio = read_json(folder / "studio.json") if not config.get("Name") else {}
-    if not config and not studio:
+    if not config and not studio and (label != "地图" or not is_map_save(folder)):
         return None
-    name = config.get("Name") or studio.get("EditName") or folder.name
+    name = config.get("Name") or studio.get("EditName")
+    if not name and label == "地图":
+        level_name = folder / "levelname.txt"
+        if not linked(level_name):
+            try:
+                name = level_name.read_text(encoding="utf-8-sig").strip()
+            except (OSError, UnicodeError):
+                pass
+    name = name or folder.name
     try:
         updated = datetime.fromisoformat(config.get("UpdateTime")).astimezone()
     except (ValueError, TypeError):
@@ -323,15 +333,16 @@ def set_startup(enabled):
                 pass
 
 
-def export_entries(folder, include_editor, *, ignore_ide=False):
+def export_entries(folder, include_editor, *, clean_idea=False, ignore_run=False):
     ignored = {".git", "__pycache__", "AI开发"}
-    if ignore_ide:
-        ignored.update((".idea", ".run"))
+    if ignore_run:
+        ignored.add(".run")
     if not include_editor:
         ignored.add(".mcs")
     for base, dirs, files in os.walk(folder):
         path = Path(base)
         dirs[:] = [name for name in dirs if name not in ignored
+                   and not (clean_idea and name.casefold() == ".idea")
                    and not (path / name).is_symlink() and not (path / name).is_junction()]
         for name in files:
             entry = path / name
@@ -342,9 +353,11 @@ def export_entries(folder, include_editor, *, ignore_ide=False):
             yield entry
 
 
-def archive_entries(project, folder, include_editor, packs_only):
+def archive_entries(project, folder, include_editor, packs_only, *, clean_idea=None):
+    if clean_idea is None:
+        clean_idea = packs_only
     if not packs_only:
-        for entry in export_entries(folder, include_editor):
+        for entry in export_entries(folder, include_editor, clean_idea=clean_idea):
             yield entry, entry.relative_to(folder)
         return
     if project.kind != "附加包":
@@ -361,7 +374,7 @@ def archive_entries(project, folder, include_editor, packs_only):
             name = f"{pack.folder.name}_{suffix}"
             suffix += 1
         names.add(name.casefold())
-        for entry in export_entries(pack.folder, False, ignore_ide=True):
+        for entry in export_entries(pack.folder, False, clean_idea=clean_idea, ignore_run=True):
             yield entry, Path(name) / entry.relative_to(pack.folder)
 
 
@@ -386,31 +399,66 @@ def atomic_zip(target, **options):
         partial.unlink(missing_ok=True)
 
 
-def export_project(project, target, include_editor, clean_python=False, *, packs_only=False, clean_pyc=False):
+def capture_python_for_docstring_cleanup(entries, folder, clean_pyc):
+    sources = {}
+    for entry, _ in entries:
+        suffix = entry.suffix.lower()
+        if suffix == ".pyo" or suffix == ".pyc" and not clean_pyc:
+            return {}, entry.relative_to(folder).as_posix()
+        if suffix == ".py":
+            data = entry.read_bytes()
+            if captures_docstrings(data):
+                return {}, entry.relative_to(folder).as_posix()
+            sources[entry] = data
+    return sources, ""
+
+
+def export_project(project, target, include_editor, clean_python=False, *, packs_only=False, clean_pyc=False,
+                   clean_idea=None, python_cleanup=None, on_docstrings_kept=None):
     folder = project.folder.resolve()
     if target.resolve().is_relative_to(folder):
         raise ValueError("请选择工程目录之外的导出位置")
+    cleanup = python_cleanup if python_cleanup is not None else PythonCleanup(comments=clean_python)
+    entries = archive_entries(project, folder, include_editor, packs_only, clean_idea=clean_idea)
+    docstrings = cleanup.docstrings
+    sources = {}
+    if docstrings and cleanup.protect_docstrings:
+        # 先检查整个 ZIP，再用扫描时的同一份源码导出，避免跨包读取的文档字符串被清理。
+        entries = tuple(entries)
+        sources, protected_by = capture_python_for_docstring_cleanup(entries, folder, clean_pyc)
+        if protected_by:
+            docstrings = False
+            if on_docstrings_kept is not None:
+                on_docstrings_kept(protected_by)
+
     skipped = []
     archive_root = Path('haha') if project.kind == '地图' else None
     with atomic_zip(target) as archive:
         if archive_root is not None:
             archive.mkdir(archive_root.as_posix())
-        for entry, relative in archive_entries(project, folder, include_editor, packs_only):
+        for entry, relative in entries:
             if archive_root is not None:
                 relative = archive_root / relative
             suffix = entry.suffix.lower()
             if clean_pyc and suffix == ".pyc":
                 continue
-            if clean_python and suffix == ".py":
-                data = entry.read_bytes()
-                try:
-                    cleaned = strip_python_source(data)
-                except (SyntaxError, UnicodeError, LookupError, ParseError, TokenError, zlib.error) as error:
-                    skipped.append((relative.as_posix(), str(error)))
-                    cleaned = data
-                archive.writestr(relative.as_posix(), cleaned)
-            else:
+            if suffix != ".py":
                 archive.write(entry, relative)
+                continue
+            if (not cleanup.comments and not docstrings) or entry.relative_to(folder).as_posix() in cleanup.excluded:
+                if entry in sources:
+                    archive.writestr(relative.as_posix(), sources[entry])
+                else:
+                    archive.write(entry, relative)
+                continue
+
+            data = sources[entry] if entry in sources else entry.read_bytes()
+            try:
+                cleaned = strip_python_source(data, comments=cleanup.comments, docstrings=docstrings)
+            except (SyntaxError, UnicodeError, LookupError, ParseError, TokenError, zlib.error) as error:
+                skipped.append((relative.as_posix(), str(error)))
+                cleaned = data
+            archive.writestr(relative.as_posix(), cleaned)
     return skipped
 
 
@@ -559,6 +607,8 @@ class ProjectLibrary:
             button.grid(row=0, column=column, sticky="ew", padx=(0, 6))
             self.kind_buttons[kind] = button
         self.button(bar, "刷新", self.refresh).pack(side="left", padx=(0, 7))
+        self.external_test_button = self.button(bar, "测试本地地图…", self.open_test_map_menu)
+        self.external_test_button.pack(side="left", padx=(0, 7))
         self.button(bar, "备份作品…", self.open_backup).pack(side="left", padx=(0, 7))
         toggle(bar, "开机自启动", self.autostart, command=self.toggle_startup).pack(side="right")
         directory = tk.Frame(self.header, bg=BG)
@@ -862,6 +912,7 @@ class ProjectLibrary:
             menu.add_command(label="补全 Python 包 __init__.py", command=lambda: self.complete_packages(project))
         menu.add_separator()
         if project.kind == "地图":
+            menu.add_command(label="配置…", command=lambda: self.open_map_configuration(project))
             menu.add_command(label="配置地图模组…", command=lambda: self.open_import(project))
             menu.add_separator()
         if project.kind == "附加包":
@@ -888,6 +939,35 @@ class ProjectLibrary:
     def open_mod_editor(self, project):
         if not self.focus_active_dialog():
             self.ui.open_mod_editor(project)
+
+    def open_test_map_menu(self):
+        if self.focus_active_dialog() or not self.can_start_project_task("测试本地地图", require_library=False):
+            return
+        button = self.external_test_button
+        menu = PixelMenu(button)
+        menu.add_command("选择 ZIP 地图…", lambda: self.choose_test_map(archive=True))
+        menu.add_command("选择地图文件夹…", lambda: self.choose_test_map(archive=False))
+        menu.tk_popup(button.winfo_rootx(), button.winfo_rooty() + button.winfo_height())
+
+    def choose_test_map(self, *, archive):
+        if archive:
+            path = filedialog.askopenfilename(parent=self.window, title="选择地图压缩包",
+                                              filetypes=(("基岩版地图", "*.zip *.mcworld"), ("所有文件", "*.*")))
+        else:
+            path = filedialog.askdirectory(parent=self.window, title="选择地图文件夹", mustexist=True)
+        if not path or not self.can_start_project_task("测试本地地图", require_library=False):
+            return
+        source = Path(path)
+        selection = Project(source, "地图", source.name, datetime.now().astimezone(), None)
+        self.start_project_task(selection, "测试本地地图", f"正在检查「{source.name}」…",
+                                open_test_map, self.finish_external_test_map, source)
+
+    def finish_external_test_map(self, _selection, project):
+        self.status.set(f"地图检查通过 · {project.name}")
+        if self.focus_active_dialog():
+            project.close()
+            return
+        self.open_game_test(project)
 
     def open_game_test(self, project):
         if self.focus_active_dialog():
@@ -953,8 +1033,9 @@ class ProjectLibrary:
     def collection_for(self, project):
         return self.location.cpp / ("Map" if project.kind == "地图" else "AddOn")
 
-    def can_start_project_task(self, title):
-        if not self.location or self.scanning or self.ui.busy or self.exporting or self.pending_project is not None:
+    def can_start_project_task(self, title, *, require_library=True):
+        if ((require_library and not self.location) or self.scanning or self.ui.busy
+                or self.exporting or self.pending_project is not None):
             messagebox.showinfo(title, "请等待当前文件操作结束", parent=self.window)
             return False
         return True
@@ -1022,6 +1103,27 @@ class ProjectLibrary:
         else:
             messagebox.showinfo("初始化 Git", "已创建本地 Git 仓库" if created else "工程或其中的模组包已有 Git 仓库",
                                 parent=self.window)
+
+    def open_map_configuration(self, project):
+        title = "地图配置"
+        if self.focus_active_dialog() or not self.can_start_project_task(title):
+            return
+        name = ask_text(title, "作品名称", parent=self.window, initialvalue=project.name)
+        if name is None or name.strip() == project.name:
+            return
+        if not 1 <= len(name.strip()) <= 80 or any(ord(char) < 32 for char in name):
+            messagebox.showerror(title, "作品名称应为 1 到 80 个字符，且不能包含换行等控制字符", parent=self.window)
+            return
+        name = name.strip()
+
+        def complete(updated, backup):
+            updated.name = name
+            self.draw()
+            detail = f" · 原配置已备份至 {backup.name}" if backup is not None else ""
+            self.status.set(f"地图名称已修改为「{name}」{detail}")
+
+        self.start_project_task(project, title, f"正在保存「{name}」…", save_addon_configuration, complete,
+                                project.folder, name, (), False)
 
     def open_addon_configuration(self, project):
         if self.focus_active_dialog():
@@ -1136,16 +1238,16 @@ class ProjectLibrary:
         try:
             backup_projects(collection, projects, target, progress.put)
         except Exception as error:
-            self.export_results.put((str(error), None, ()))
+            self.export_results.put((str(error), None, (), ""))
         else:
-            self.export_results.put((None, str(target), ()))
+            self.export_results.put((None, str(target), (), ""))
 
     def open_export(self, project):
         if self.exporting or self.pending_project is not None or self.focus_active_dialog():
             return
         dialog = CenteredDialog(self.window, "导出 ZIP")
         self.active_dialog = dialog
-        dialog.geometry("420x330")
+        dialog.geometry("460x455")
         dialog.bind("<Escape>", lambda _: dialog.dismiss())
         panel = ttk.Frame(dialog, padding=16)
         panel.pack(fill="both", expand=True)
@@ -1154,17 +1256,56 @@ class ProjectLibrary:
         scopes = [("standard", "普通导出"), ("editor", "包含编辑信息")]
         if project.kind == "附加包":
             scopes.append(("packs", "仅行为包和资源包"))
+        clean_idea = tk.BooleanVar(master=dialog)
+        idea_overridden = False
+
+        def update_cleanup_default():
+            if not idea_overridden:
+                clean_idea.set(scope.get() == "packs")
+
+        def remember_cleanup_choice():
+            nonlocal idea_overridden
+            idea_overridden = True
+
         for value, label in scopes:
-            ttk.Radiobutton(panel, text=label, variable=scope, value=value).pack(anchor="w", pady=2)
+            ttk.Radiobutton(panel, text=label, variable=scope, value=value,
+                            command=update_cleanup_default).pack(anchor="w", pady=2)
         clean_python = tk.BooleanVar(master=dialog)
+        clean_docstrings = tk.BooleanVar(master=dialog)
+        protect_docstrings = tk.BooleanVar(master=dialog, value=True)
         clean_pyc = tk.BooleanVar(master=dialog)
-        ttk.Checkbutton(panel, text="清理 Python 注释和文档字符串", variable=clean_python).pack(anchor="w", pady=(12, 0))
+        excluded = frozenset()
+
+        def choose_exclusions():
+            nonlocal excluded
+            folder = project.folder.resolve()
+            try:
+                paths = sorted({path.relative_to(folder).as_posix()
+                                for path, _ in archive_entries(project, folder, scope.get() == "editor",
+                                                               scope.get() == "packs", clean_idea=clean_idea.get())
+                                if path.suffix.lower() == ".py"}, key=str.casefold)
+            except (OSError, ValueError, KeyError) as error:
+                messagebox.showerror("选择原样保留的 Python 文件", str(error), parent=dialog)
+                return
+            chosen = self.select_python_exclusions(dialog, paths, excluded)
+            if chosen is not None:
+                excluded = chosen
+                exclude_button.configure(text=f"原样保留指定 .py 文件…（{len(excluded)}）")
+
+        ttk.Checkbutton(panel, text="清理 Python 注释", variable=clean_python).pack(anchor="w", pady=(12, 0))
+        ttk.Checkbutton(panel, text="清理 Python 文档字符串", variable=clean_docstrings).pack(anchor="w", pady=(2, 0))
+        ttk.Checkbutton(panel, text="自动保护运行时文档字符串", variable=protect_docstrings).pack(anchor="w", padx=16)
+        exclude_button = ttk.Button(panel, text="原样保留指定 .py 文件…（0）", command=choose_exclusions)
+        exclude_button.pack(anchor="w", pady=(4, 4))
         ttk.Checkbutton(panel, text="清理 .pyc 文件", variable=clean_pyc).pack(anchor="w", pady=(2, 0))
+        ttk.Checkbutton(panel, text="清理 .idea", variable=clean_idea,
+                        command=remember_cleanup_choice).pack(anchor="w", pady=(2, 0))
 
         def choose_destination():
-            selected, clean, omit_pyc = scope.get(), clean_python.get(), clean_pyc.get()
-            dialog.dismiss(lambda: self.export(project, selected == "editor", clean,
-                                               packs_only=selected == "packs", clean_pyc=omit_pyc))
+            selected, omit_pyc, omit_idea = scope.get(), clean_pyc.get(), clean_idea.get()
+            cleanup = PythonCleanup(clean_python.get(), clean_docstrings.get(), protect_docstrings.get(), excluded)
+            dialog.dismiss(lambda: self.export(project, selected == "editor", packs_only=selected == "packs",
+                                               clean_pyc=omit_pyc, clean_idea=omit_idea, python_cleanup=cleanup))
 
         footer = ttk.Frame(panel)
         footer.pack(side="bottom", fill="x", pady=(12, 0))
@@ -1172,16 +1313,68 @@ class ProjectLibrary:
         ttk.Button(footer, text="取消", command=dialog.dismiss).pack(side="right", padx=(0, 8))
         dialog.show()
 
-    def export(self, project, include_editor, clean_python=False, *, packs_only=False, clean_pyc=False):
+    @staticmethod
+    def select_python_exclusions(parent, paths, current):
+        dialog = CenteredDialog(parent, "选择原样保留的 Python 文件")
+        dialog.geometry("720x465")
+        panel = ttk.Frame(dialog, padding=12)
+        panel.pack(fill="both", expand=True)
+        query = tk.StringVar(dialog)
+        search = SearchField(panel, "搜索相对路径", textvariable=query, search=True)
+        search.pack(fill="x", pady=(0, 6))
+        rows = ttk.Frame(panel)
+        rows.pack(fill="both", expand=True)
+        selected = set(current).intersection(paths)
+        count = tk.StringVar(dialog, value=f"已选 {len(selected)} 个文件")
+
+        def toggle(path):
+            selected.symmetric_difference_update((path,))
+            count.set(f"已选 {len(selected)} 个文件")
+
+        listing = CheckList(rows, "工程内相对路径", selected.__contains__, toggle)
+        scrollbar = ttk.Scrollbar(rows, orient="vertical", command=listing.yview)
+        scrollbar.pack(side="right", fill="y")
+        listing.configure(yscrollcommand=scrollbar.set)
+        listing.pack(side="left", fill="both", expand=True)
+
+        def filter_paths(*_):
+            term = query.get().strip().casefold()
+            listing.replace((path, path) for path in paths if term in path.casefold())
+
+        query.trace_add("write", filter_paths)
+        filter_paths()
+        footer = ttk.Frame(panel)
+        footer.pack(fill="x", pady=(10, 0))
+        ttk.Label(footer, textvariable=count).pack(side="left")
+        confirmed = False
+
+        def accept():
+            nonlocal confirmed
+            confirmed = True
+            dialog.dismiss()
+
+        ttk.Button(footer, text="确定", style="Action.TButton", command=accept).pack(side="right")
+        ttk.Button(footer, text="取消", command=dialog.dismiss).pack(side="right", padx=(0, 8))
+        dialog.bind("<Escape>", lambda _: dialog.dismiss())
+        dialog.show()
+        search.entry.focus_set()
+        parent.wait_window(dialog)
+        if parent.winfo_exists():
+            parent.grab_set()
+            parent.focus_dialog()
+        return frozenset(selected) if confirmed else None
+
+    def export(self, project, include_editor, clean_python=False, *, packs_only=False, clean_pyc=False,
+               clean_idea=None, python_cleanup=None):
         if self.exporting or self.pending_project is not None:
             return
-        if clean_python and not messagebox.askyesno(
-            "导出并清理 Python 源码",
-            "将移除 ZIP 内 Python 文件的注释和文档字符串。命令框等模组可能通过文档字符串注册功能，"
-            "清理后的包可能失去这些功能。继续吗？",
-            parent=self.window, default="no",
-        ):
-            return
+        if python_cleanup and python_cleanup.docstrings and not python_cleanup.protect_docstrings:
+            if not messagebox.askyesno(
+                "清理文档字符串",
+                "自动保护已关闭。清理后，依赖文档字符串的命令注册和商品处理可能失效。继续导出吗？",
+                parent=self.window, default="no",
+            ):
+                return
         name = "".join(c if c not in '<>:"/\\|?*' else "_" for c in project.name).rstrip(" .")
         suffix = "-模组包.zip" if packs_only else ".zip"
         selected = filedialog.asksaveasfilename(parent=self.window, initialfile=(name or project.folder.name) + suffix,
@@ -1189,18 +1382,20 @@ class ProjectLibrary:
         if selected:
             self.exporting = True
             self.status.set("正在导出 " + project.name)
-            threading.Thread(target=self.run_export,
-                             args=(project, Path(selected), include_editor, clean_python, packs_only, clean_pyc)).start()
+            threading.Thread(target=self.run_export, args=(project, Path(selected), include_editor, clean_python),
+                             kwargs={"packs_only": packs_only, "clean_pyc": clean_pyc, "clean_idea": clean_idea,
+                                     "python_cleanup": python_cleanup}).start()
             self.window.after(100, self.finish_export)
 
-    def run_export(self, project, target, include_editor, clean_python, packs_only, clean_pyc):
+    def run_export(self, project, target, include_editor, clean_python, **options):
+        kept = []
         try:
             skipped = export_project(project, target, include_editor, clean_python,
-                                     packs_only=packs_only, clean_pyc=clean_pyc)
+                                     on_docstrings_kept=kept.append, **options)
         except Exception as error:
-            self.export_results.put((str(error), None, ()))
+            self.export_results.put((str(error), None, (), ""))
         else:
-            self.export_results.put((None, str(target), skipped))
+            self.export_results.put((None, str(target), skipped, kept[0] if kept else ""))
 
     def finish_export(self, progress=None):
         action = "备份" if progress is not None else "导出"
@@ -1213,16 +1408,22 @@ class ProjectLibrary:
                 if current is not None:
                     self.status.set(current)
         try:
-            error, target, skipped = self.export_results.get_nowait()
+            error, target, skipped, kept_by = self.export_results.get_nowait()
         except Empty:
             self.window.after(100, self.finish_export, progress)
             return
         self.exporting = False
-        self.status.set(f"{action}失败" if error else f"已{action} {target}")
         if error:
+            self.status.set(f"{action}失败")
             messagebox.showerror(f"{action} ZIP", error, parent=self.window)
-        elif skipped:
-            self.status.set(f"已导出 · {len(skipped)} 个 Python 文件按原样保留")
+            return
+        detail = f"已{action} {target}"
+        if kept_by:
+            detail += f" · 已自动保留文档字符串（{kept_by}）"
+        if skipped:
+            detail += f" · {len(skipped)} 个 Python 文件按原样保留"
+        self.status.set(detail)
+        if skipped:
             self.show_export_skips(skipped)
 
     def show_export_skips(self, skipped):

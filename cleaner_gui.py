@@ -229,7 +229,7 @@ class CleanerWindow:
         self.tools.stop()
         self.window.destroy()
 
-    def mcp_launch_test(self, project_id, addon_ids, player, debug=True, world_options=None):
+    def mcp_launch_test(self, project_id, addon_ids, player, debug=True, world_options=None, *, source=None):
         if not isinstance(debug, bool):
             raise ValueError("debug 应为布尔值")
         if not self.mcp_launch_lock.acquire(blocking=False):
@@ -245,7 +245,7 @@ class CleanerWindow:
                     or (game_test and game_test.busy)):
                 raise ValueError("请等待当前文件操作结束")
             session = launch_project_test(tuple(self.library.projects), project_id, self.library.location.download,
-                                          addon_ids, player, debug=debug, world_options=world_options)
+                                          addon_ids, player, debug=debug, world_options=world_options, source=source)
             self.game_sessions[session.world.name] = session
             self.mcp_results.put(session)
             return game_session_info(session)

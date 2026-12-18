@@ -12,6 +12,7 @@ from game_testing.commands import EXTRA_GAME_TOOLS, GAME_TEST_ACTIONS
 from performance.commands import PERFORMANCE_ACTIONS, PERFORMANCE_TOOLS
 from desktop_tools.python_test import execute_local_python
 from work_library.python_packages import complete_python_packages
+from desktop_tools.project_file_backup import backup_project_file, list_project_file_backups, restore_project_file
 from desktop_tools.project_files import list_project_file_categories, list_project_files, project_text, write_project_text
 
 PORT = 8765
@@ -22,6 +23,20 @@ PROJECT_FILE_TOOLS = (
     {"name": "complete_python_packages", "description": "补全作品行为包中缺失的 __init__.py，已有文件保留，可用 preview 只列出缺失文件",
      "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}, "preview": {"type": "boolean"}},
                      "required": ["id"]}, "annotations": {"idempotentHint": True, "destructiveHint": False}},
+    {"name": "backup_project_file", "description": "按原始字节备份作品内指定文件，支持结构、贴图、脚本和其他文件。返回备份 ID 和 ZIP 路径",
+     "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}, "path": {"type": "string"}, "revision": {"type": "string"}},
+                     "required": ["id", "path"], "additionalProperties": False},
+     "annotations": {"destructiveHint": False}},
+    {"name": "list_project_file_backups", "description": "查询当前作品的文件备份，可按作品内相对路径筛选",
+     "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}, "path": {"type": "string"},
+                     "limit": {"type": "integer", "minimum": 1, "maximum": 500}},
+                     "required": ["id"], "additionalProperties": False},
+     "annotations": {"readOnlyHint": True}},
+    {"name": "restore_project_file", "description": "按备份 ID 还原当前作品的文件。覆盖前自动备份现有版本，dry_run 仅预览",
+     "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}, "backup_id": {"type": "string"},
+                     "revision": {"type": "string"}, "dry_run": {"type": "boolean", "default": False}},
+                     "required": ["id", "backup_id"], "additionalProperties": False},
+     "annotations": {"destructiveHint": True}},
     {"name": "list_project_file_categories", "description": "查看当前作品实际包含的可编辑游戏文件分类和数量",
      "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]},
      "annotations": {"readOnlyHint": True}},
@@ -55,11 +70,13 @@ TOOLS = (
      "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}, "packs_only": {"type": "boolean"}},
                      "required": ["id"]},
      "annotations": {"readOnlyHint": True}},
-    {"name": "launch_game_test", "description": "按作品 ID 启动网易版独立本地游戏测试，地图和附加包均可用 addon_ids 额外加载附加包",
+    {"name": "launch_game_test", "description": "按作品 ID 或本机地图路径启动网易版独立测试，外部地图无需导入作品库",
      "inputSchema": {"type": "object", "properties": {"id": {"type": "string"},
+                     "source": {"type": "string", "description": "地图 ZIP、MCWORLD 或文件夹的本机绝对路径"},
                      "addon_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 16},
-                     "player": {"type": "string", "maxLength": 64}, "debug": {"type": "boolean"},
-                     "world_options": WORLD_OPTIONS_SCHEMA}, "required": ["id"]}},
+                     "player": {"type": "string", "maxLength": 64},
+                     "debug": {"type": "boolean", "description": "是否开启本地调试，外部地图默认关闭"},
+                     "world_options": WORLD_OPTIONS_SCHEMA}, "oneOf": [{"required": ["id"]}, {"required": ["source"]}]}},
     {"name": "list_game_tests", "description": "查询本工具界面与 MCP 启动的测试会话及日志路径",
      "inputSchema": {"type": "object", "properties": {}}, "annotations": {"readOnlyHint": True}},
     {"name": "get_current_game_test", "description": "返回菜单最近启动且仍在运行的游戏测试，可获取会话 ID、PID、游戏程序和日志路径。没有运行中的会话时返回 null",
@@ -181,10 +198,13 @@ class Handler(BaseHTTPRequestHandler):
             except OSError as error:
                 raise ValueError(str(error)) from error
         if name == "launch_game_test":
+            source = args.get("source")
+            if "source" in args and (not isinstance(source, str) or not Path(source).is_absolute()):
+                raise ValueError("MCP 地图来源必须是本机绝对路径")
             try:
                 return self.server.launch_test(args.get("id"), args.get("addon_ids", []),
-                                               args.get("player", "Developer"), args.get("debug", True),
-                                               args.get("world_options"))
+                                               args.get("player", "Developer"), args.get("debug", source is None),
+                                               args.get("world_options"), source=source)
             except (OSError, KeyError, TypeError) as error:
                 raise ValueError(str(error)) from error
         if name == "list_game_tests":
@@ -217,6 +237,13 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     if name == "complete_python_packages":
                         return complete_python_packages(matches[0].folder, preview=args.get("preview", False))
+                    if name == "backup_project_file":
+                        return backup_project_file(matches[0], args.get("path"), args.get("revision"))
+                    if name == "list_project_file_backups":
+                        return list_project_file_backups(matches[0], args.get("path"), args.get("limit", 50))
+                    if name == "restore_project_file":
+                        return restore_project_file(matches[0], args.get("backup_id"), args.get("revision"),
+                                                    dry_run=args.get("dry_run", False))
                     if name == "list_project_file_categories":
                         return list_project_file_categories(matches[0])
                     if name == "list_project_files":
