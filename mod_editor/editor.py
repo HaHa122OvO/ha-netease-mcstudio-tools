@@ -21,8 +21,9 @@ from bedrock_ui.theme import BG, CARD, EDGE, FIELD, FONT, INK, MUTED
 from bedrock_ui.widgets import button, checkbox, dropdown, text_input
 from .assets import ProjectAssets, walk_files
 from .catalog import Component, ComponentCatalog, NAMES, array_default, field_defaults, is_legacy
-from .field_metadata import COMPONENT_HINTS, SOUND_CATEGORIES, color_style, command_arg, enum_choices, field_name, numeric_range
-from .property_controls import block_texture_input, choice_input, color_input, number_input, text_input_modes
+from .field_metadata import (COMPONENT_HINTS, SOUND_CATEGORIES, accepts_decimal, can_append_array, book_fields,
+                             color_style, command_arg, enum_choices, field_name, numeric_range)
+from .property_controls import bind_value_input, block_texture_input, choice_input, color_input, number_input, text_input_modes
 from .documents import (CATEGORIES, FIXED_NAMES, IDENTIFIER, NEW_OPTIONS, PYTHON, RESOURCE, Configuration, Document,
                          creation_sides, new_configuration, parse_jsonc, scan_project)
 
@@ -310,8 +311,6 @@ class ModEditor(tk.Frame):
         lower.bind("<Configure>", lambda event: self.field_help.configure(wraplength=max(80, event.width - 4)))
         self.value_row = tk.Frame(lower, bg=CARD)
         self.value_row.pack(fill="x")
-        self.apply_button = button(lower, "应用属性", self.apply_field, style="Action.TButton", state="disabled")
-        self.apply_button.pack(side="right", pady=(5, 0))
 
         frame = tk.Frame(self.properties, bg=CARD)
         frame.pack(fill="both", expand=True)
@@ -338,7 +337,7 @@ class ModEditor(tk.Frame):
         self.tree.bind("<<TreeviewOpen>>", lambda _: self.expand(self.tree.focus()))
         self.tree.bind("<<TreeviewSelect>>", self.show_field)
         self.tree.bind("<Double-1>", self.edit_cell)
-        self.value_get = None
+        self.field_path = None
 
     def fit_property_buttons(self, event):
         columns = 4 if event.width >= 384 else 2
@@ -811,11 +810,18 @@ class ModEditor(tk.Frame):
         if self.record:
             self.open_record(self.record, force=True)
 
-    def load_text(self, source):
+    def load_text(self, source, *, keep_view=False):
+        if keep_view:
+            position = self.editor.index("insert")
+            horizontal, vertical = self.editor.xview()[0], self.editor.yview()[0]
         if self.document is not None:
             self.document.source = source
         self.editor.delete("1.0", "end")
         self.editor.insert("1.0", source.replace("\r\n", "\n"))
+        if keep_view:
+            self.editor.mark_set("insert", position)
+            self.editor.xview_moveto(horizontal)
+            self.editor.yview_moveto(vertical)
 
     def update_document(self):
         if self.document is None:
@@ -855,7 +861,7 @@ class ModEditor(tk.Frame):
             if reveal:
                 self.editor.see(f"{error.lineno}.0")
 
-    def read_editor(self, selection=None):
+    def read_editor(self, selection=None, *, keep_input=None):
         self.update_document()
         redraw = selection is not None
         for path, document in self.documents.items():
@@ -882,7 +888,7 @@ class ModEditor(tk.Frame):
                 self.data = self.data_for(self.record)
                 has_data = self.has_data(self.record)
             if has_data:
-                self.draw_tree(chosen)
+                self.draw_tree(chosen, keep_input=keep_input)
             else:
                 self.clear_tree()
                 self.show_field()
@@ -928,11 +934,13 @@ class ModEditor(tk.Frame):
     def position_property_previews(self):
         self.preview_job = None
         self.position_inline_editor()
-        for row, (control, desired_width) in self.property_previews.items():
+        for row, (control, desired_width, align_right) in self.property_previews.items():
             bounds = self.tree.bbox(row, "value")
             if bounds:
                 x, y, width, height = bounds
-                control.place(x=x + 5, y=y + 3, width=min(desired_width, max(8, width - 8)), height=max(8, height - 6))
+                fitted = min(desired_width, max(8, width - 8))
+                left = x + width - fitted - 4 if align_right else x + 5
+                control.place(x=left, y=y + 3, width=fitted, height=max(8, height - 6))
             else:
                 control.place_forget()
 
@@ -953,18 +961,21 @@ class ModEditor(tk.Frame):
         changed = [int(choice[i:i + 2], 16) for i in (1, 3, 5)] if style == "rgb" else choice
         self.commit_property(path, changed, path)
 
-    def clear_tree(self):
-        self.close_inline_editor()
-        for control, _ in self.property_previews.values():
+    def clear_tree(self, *, keep_inline=False):
+        if not keep_inline:
+            self.close_inline_editor()
+        for control, _, _ in self.property_previews.values():
             control.destroy()
         self.property_previews.clear()
         self.tree.delete(*self.tree.get_children())
         self.paths.clear()
         self.reverse_paths.clear()
 
-    def draw_tree(self, selection):
+    def draw_tree(self, selection, *, keep_input=None):
         opened = [path for row, path in self.paths.items() if self.tree.item(row, "open")]
-        self.clear_tree()
+        position = self.tree.yview()[0] if keep_input and self.paths else None
+        keep_inline = keep_input == "inline" and self.inline_editor is not None
+        self.clear_tree(keep_inline=keep_inline)
         root = self.insert_node("", (), self.data)
         self.expand(root)
         self.tree.item(root, open=True)
@@ -994,8 +1005,15 @@ class ModEditor(tk.Frame):
             chosen = root
         self.tree.selection_set(chosen)
         self.tree.focus(chosen)
-        self.tree.see(chosen)
-        self.show_field()
+        if position is not None:
+            self.tree.yview_moveto(position)
+        else:
+            self.tree.see(chosen)
+        if keep_inline:
+            self.inline_editor = chosen, self.inline_editor[1]
+            self.schedule_property_previews()
+        if keep_input != "field" or self.selected_path() != selection:
+            self.show_field()
 
     def get_value(self, path):
         value = self.data
@@ -1054,7 +1072,7 @@ class ModEditor(tk.Frame):
             control, read = choice_input(self.tree, value, choices)
         else:
             control, read = number_input(self.tree, value, numeric_range(record.kind, real_path),
-                                         strict=record.kind == "状态效果")
+                                         strict=record.kind == "状态效果", decimal=accepts_decimal(record.kind, real_path))
         self.tree.focus(row)
         self.tree.selection_set(row)
         self.inline_editor = row, control
@@ -1072,12 +1090,18 @@ class ModEditor(tk.Frame):
                     self.commit_property(path, result, path)
             return "break"
 
-        control.bind("<Return>", apply)
+        def finish(_event):
+            self.change_property_value(path, control, read, "inline")
+            self.close_inline_editor()
+            return "break"
+
+        control.bind("<Return>", apply if choices else finish)
         control.bind("<Escape>", lambda _: self.close_inline_editor())
         if choices:
             control.bind("<<ComboboxSelected>>", apply, add="+")
             control.event_generate("<Down>")
         else:
+            bind_value_input(control, lambda: self.change_property_value(path, control, read, "inline"))
             control.selection_range(0, "end")
         return "break"
 
@@ -1126,7 +1150,7 @@ class ModEditor(tk.Frame):
             control = tk.Button(self.tree, text=color, bg=color, fg=ink, activebackground=color,
                                                activeforeground=ink, relief="flat", cursor="hand2", padx=1, pady=0,
                                 command=lambda: self.pick_tree_color(path))
-            self.property_previews[row] = control, 80
+            self.property_previews[row] = control, 80, False
         elif thumbnail is not None:
             display = texture.name
             self.tree.set(row, "value", display)
@@ -1135,14 +1159,17 @@ class ModEditor(tk.Frame):
                                 relief="flat", cursor="hand2", padx=3, pady=0,
                                 command=lambda: self.select_texture_row(row))
             control.image = thumbnail
-            self.property_previews[row] = control, control.winfo_reqwidth() + 4
+            self.property_previews[row] = control, control.winfo_reqwidth() + 4, False
         elif type(value) is bool and path:
             selected = tk.BooleanVar(self.tree, value=value)
             control = checkbox(self.tree, "", selected, style="Property.TCheckbutton",
                                command=lambda: self.toggle_tree_boolean(path))
             control.variable = selected
-            self.property_previews[row] = control, control.winfo_reqwidth() + 2
+            self.property_previews[row] = control, control.winfo_reqwidth() + 2, False
             self.tree.set(row, "value", "")
+        elif path and isinstance(value, list) and can_append_array(record.kind, real_path):
+            control = button(self.tree, "＋", lambda: self.add_array(path), style="Icon.TButton", width=3)
+            self.property_previews[row] = control, max(28, control.winfo_reqwidth()), True
         if row in self.property_previews:
             self.schedule_property_previews()
         self.paths[row] = path
@@ -1198,20 +1225,25 @@ class ModEditor(tk.Frame):
             options = self.catalog.fields_for(kind, is_legacy(self.parsed[record.path], kind), component, suffix[:-1])
             if key in options:
                 return options[key]
+        if kind == "书本":
+            spec = book_fields(record.role, real_path[:-1]).get(key)
+            if spec is not None:
+                return Component(*spec)
         display = field_name(kind, real_path)
         if display is None:
             display = f"[{key}]" if isinstance(key, int) else NAMES.get(key, key)
         return Component(display, None, COMPONENT_HINTS.get((kind, key), ""))
 
     def show_field(self, event=None):
+        path = self.selected_path() if self.paths else None
+        if event is not None and self.field_path == path:
+            return
+        self.field_path = path
         for widget in self.value_row.winfo_children():
             widget.destroy()
-        self.value_get = None
-        self.apply_button.state(("disabled",))
         self.field_help.configure(text="")
-        if not self.paths:
+        if path is None:
             return
-        path = self.selected_path()
         value = self.get_value(path)
         record, real_path = self.inspect_target(path)
         name = " / ".join(str(key) for key in real_path) if real_path else record.relative
@@ -1232,37 +1264,35 @@ class ModEditor(tk.Frame):
         parent = self.value_row
         if record.entry and real_path == ("textures",) and (
                 isinstance(value, str) or isinstance(value, dict) and all(isinstance(item, str) for item in value.values())):
-            control, self.value_get = block_texture_input(parent, value, self.assets.values["方块贴图键"])
+            control, read = block_texture_input(parent, value, self.assets.values["方块贴图键"])
         elif (style == "rgb" and isinstance(value, list) and len(value) == 3
                 and all(type(part) is int for part in value) or style == "hex" and isinstance(value, str)):
-            control, self.value_get = color_input(parent, value, style)
+            control, read = color_input(parent, value, style)
         elif command_default and (value is None or isinstance(value, (dict, list))):
             control = SyntaxText(parent, language="json", height=4, width=1, bg=FIELD, fg=INK, insertbackground=INK)
             control.insert("1.0", text_value(value))
-            self.value_get = lambda: parse_jsonc(control.get("1.0", "end-1c"))[0]
+            read = lambda: parse_jsonc(control.get("1.0", "end-1c"))[0]
         elif isinstance(value, (dict, list)):
             ttk.Label(parent, text=f"{TITLES[type(value)]} · {len(value)} 项").pack(anchor="w")
             return
         elif choices:
-            control, self.value_get = choice_input(parent, value, choices)
+            control, read = choice_input(parent, value, choices)
         elif isinstance(value, bool):
             checked = tk.BooleanVar(parent, value=value)
             control = ttk.Checkbutton(parent, text="启用", variable=checked)
-            self.value_get = checked.get
+            read = checked.get
         elif type(value) in (int, float):
-            control, self.value_get = number_input(parent, value, numeric_range(record.kind, real_path),
-                                                   strict=record.kind == "状态效果")
-            control.bind("<Return>", lambda _: self.apply_field())
+            control, read = number_input(parent, value, numeric_range(record.kind, real_path),
+                                         strict=record.kind == "状态效果", decimal=accepts_decimal(record.kind, real_path))
         elif isinstance(value, str):
             multiline = record.kind in ("书本", "自定义命令") and real_path[-1:] in (("content",), ("description",), ("info",), ("lockMsg",))
-            control, self.value_get = text_input_modes(parent, value, multiline, self.apply_field, self.status.set)
+            control, read = text_input_modes(parent, value, multiline, self.status.set)
         else:
             control = text_input(parent)
             control.insert(0, text_value(value))
-            self.value_get = lambda: parse_jsonc(control.get())[0]
-            control.bind("<Return>", lambda _: self.apply_field())
+            read = lambda: parse_jsonc(control.get())[0]
         control.pack(fill="x", expand=True)
-        self.apply_button.state(("!disabled",))
+        bind_value_input(control, lambda: self.change_property_value(path, control, read, "field"))
 
     def find_field(self):
         self.read_editor()
@@ -1288,22 +1318,18 @@ class ModEditor(tk.Frame):
         self.tree.see(row)
         self.status.set(f"搜索结果 {index + 1} / {len(matches)}")
 
-    def apply_field(self):
-        getter = self.value_get
+    def change_property_value(self, path, control, read, keep_input):
         self.read_editor()
-        if self.value_get is None or self.value_get is not getter:
+        if not control.winfo_exists() or self.selected_path() != path:
             return
-        path = self.selected_path()
         value = self.get_value(path)
         try:
-            changed = self.value_get()
-            if (type(value) is int and type(changed) is not int or
-                    type(value) is float and type(changed) not in (int, float)):
-                raise ValueError("请输入与当前字段类型相符的数字")
-            if changed != value or type(changed) is not type(value):
-                self.commit_property(path, changed, path)
-        except (ValueError, RecursionError) as error:
-            self.status.set(str(error))
+            changed = read()
+        except (KeyError, ValueError, RecursionError) as error:
+            self.status.set(f"属性输入尚未生效 · {error}")
+            return
+        if changed != value or type(changed) is not type(value):
+            self.commit_property(path, changed, path, keep_input=keep_input)
 
     def add_property(self):
         self.read_editor()
@@ -1322,11 +1348,14 @@ class ModEditor(tk.Frame):
         record, real_path = self.inspect_target(path)
         kind = record.kind
         component, suffix = self.component_context(real_path)
-        defaults = {"textures": "", "sound": "stone"} if record.entry and not real_path else field_defaults(kind, real_path, current)
-        options = self.catalog.fields_for(kind, is_legacy(self.parsed[record.path], kind), component, suffix) if component else {
-            key: Component(field_name(kind, (*real_path, key)) or NAMES.get(key, key), value)
-            for key, value in defaults.items()
-        }
+        if kind == "书本":
+            options = {key: Component(*spec) for key, spec in book_fields(record.role, real_path).items()}
+        elif component:
+            options = self.catalog.fields_for(kind, is_legacy(self.parsed[record.path], kind), component, suffix)
+        else:
+            defaults = {"textures": "", "sound": "stone"} if record.entry and not real_path else field_defaults(kind, real_path)
+            options = {key: Component(field_name(kind, (*real_path, key)) or NAMES.get(key, key), value)
+                       for key, value in defaults.items()}
         available = {key: value for key, value in options.items() if key not in current}
         if available:
             available["＋ 自定义字段"] = Component("输入字段名和值", None)
@@ -1398,24 +1427,34 @@ class ModEditor(tk.Frame):
         dialog.geometry("460x245")
         dialog.show()
 
-    def add_array(self):
+    def add_array(self, path=None):
         self.read_editor()
         if not self.paths:
             return
-        path = self.selected_path()
-        if not isinstance(self.get_value(path), list):
-            path = path[:-1]
-        values = self.get_value(path)
+        if path is None:
+            path = self.selected_path()
+            if not isinstance(self.get_value(path), list):
+                path = path[:-1]
+        try:
+            values = self.get_value(path)
+        except (KeyError, IndexError, TypeError):
+            return
         if not isinstance(values, list):
             self.status.set("请选择数组或数组中的项目")
             return
         record, real_path = self.inspect_target(path)
+        if not can_append_array(record.kind, real_path):
+            self.status.set("该字段的数组长度固定")
+            return
+
+        def append(value):
+            self.commit_property(path, [*values, value], (*path, len(values)))
+
         default = array_default(record.kind, real_path)
-        if default is not None:
-            self.commit_property(path, [*values, default], path + (len(values),))
+        if default is None:
+            self.ask_value("添加数组项", append)
         else:
-            self.ask_value("添加数组项", lambda value: self.commit_property(
-                path, [*values, value], path + (len(values),)))
+            append(default)
 
     def add_component(self):
         self.read_editor()
@@ -1465,7 +1504,7 @@ class ModEditor(tk.Frame):
         del target[path[-1]]
         self.commit_property(path[:-1], target, path[:-1])
 
-    def commit_property(self, path, value, selection):
+    def commit_property(self, path, value, selection, *, keep_input=None):
         record, real_path = self.inspect_target(path)
         self.activate_source(record)
         try:
@@ -1478,8 +1517,8 @@ class ModEditor(tk.Frame):
         self.document.undo.append(previous)
         del self.document.undo[:-12]
         self.document.redo.clear()
-        self.load_text(changed)
-        self.read_editor(selection)
+        self.load_text(changed, keep_view=keep_input is not None)
+        self.read_editor(selection, keep_input=keep_input)
         self.status.set("属性已修改，保存后写入作品")
 
     def undo(self, _event=None):

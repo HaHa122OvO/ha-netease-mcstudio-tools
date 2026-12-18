@@ -21,15 +21,58 @@ def choice_input(parent, value, choices):
     return control, lambda: labels[control.get()]
 
 
-def number_input(parent, value, limits=None, *, strict=False):
+def bind_value_input(control, changed):
+    "监听属性控件的修改，合并一次输入操作产生的多个事件。"
+    job = None
+
+    def run():
+        nonlocal job
+        job = None
+        changed()
+
+    def schedule(*_):
+        nonlocal job
+        if job is None:
+            job = control.after_idle(run)
+
+    def watch(widget):
+        if isinstance(widget, ttk.Combobox):
+            widget.bind("<<ComboboxSelected>>", schedule, add="+")
+        elif isinstance(widget, ttk.Entry):
+            variable = tk.StringVar(widget, value=widget.get())
+            widget.configure(textvariable=variable)
+            trace = variable.trace_add("write", schedule)
+            widget.bind("<Destroy>", lambda _: variable.trace_remove("write", trace), add="+")
+        elif isinstance(widget, tk.Text):
+            def modified(_):
+                if widget.edit_modified():
+                    widget.edit_modified(False)
+                schedule()
+            widget.bind("<<Modified>>", modified, add="+")
+        elif isinstance(widget, ttk.Checkbutton):
+            widget.configure(command=schedule)
+        for child in widget.winfo_children():
+            watch(child)
+
+    def cancel(_):
+        if job is not None:
+            control.after_cancel(job)
+
+    watch(control)
+    control.bind("<<PropertyValueChanged>>", schedule, add="+")
+    control.bind("<Destroy>", cancel, add="+")
+
+
+def number_input(parent, value, limits=None, *, strict=False, decimal=False):
+    decimal = decimal or type(value) is float
     limits = limits or (-1000000000, 1000000000)
     control = ttk.Spinbox(parent, from_=min(limits[0], value), to=max(limits[1], value),
-                          increment=0.1 if type(value) is float else 1, width=1)
+                          increment=0.1 if decimal else 1, width=1)
     control.set(str(value))
 
     def read():
         result, _ = parse_jsonc(control.get())
-        allowed = (int, float) if type(value) is float else (int,)
+        allowed = (int, float) if decimal else (int,)
         if type(result) not in allowed:
             raise ValueError("请输入与字段类型相符的数字")
         if strict and not limits[0] <= result <= limits[1]:
@@ -39,7 +82,7 @@ def number_input(parent, value, limits=None, *, strict=False):
     return control, read
 
 
-def text_input_modes(parent, value, multiline, apply, status):
+def text_input_modes(parent, value, multiline, status):
     frame = tk.Frame(parent, bg=CARD)
     actions = tk.Frame(frame, bg=CARD)
     actions.pack(fill="x", pady=(0, 4))
@@ -47,7 +90,6 @@ def text_input_modes(parent, value, multiline, apply, status):
     editor.pack(fill="x")
     single = text_input(editor, width=1)
     multi = tk.Text(editor, height=5, width=1, bg=FIELD, fg=INK, insertbackground=INK, wrap="word", undo=True)
-    single.bind("<Return>", lambda _: apply())
     mode = None
 
     def read():
@@ -167,12 +209,16 @@ def block_texture_input(parent, value, choices):
     mode.current(previous_mode)
     getters = {}
 
+    def notify(_event=None):
+        frame.event_generate("<<PropertyValueChanged>>")
+
     def draw():
         for widget in area.winfo_children():
             widget.destroy()
         getters.clear()
         if mode.current() == 0:
             control, getters["all"] = choice_input(area, uniform, choices)
+            control.bind("<<ComboboxSelected>>", notify, add="+")
             control.pack(fill="x")
         else:
             for key, label in BLOCK_FACES:
@@ -181,6 +227,7 @@ def block_texture_input(parent, value, choices):
                 ttk.Label(row, text=label, width=5).pack(side="left")
                 fallback = members.get("side", uniform) if key not in ("up", "down") else uniform
                 control, getters[key] = choice_input(row, members.get(key, members.get("all", fallback)), choices)
+                control.bind("<<ComboboxSelected>>", notify, add="+")
                 control.pack(fill="x", expand=True)
 
     def change_mode(_event):
@@ -193,6 +240,7 @@ def block_texture_input(parent, value, choices):
             uniform = members["up"]
         previous_mode = mode.current()
         draw()
+        notify()
 
     def read():
         if mode.current() == 0:

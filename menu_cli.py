@@ -1,15 +1,17 @@
 "哈哈开发菜单命令行入口"
 import argparse
 import json
+import os
 from pathlib import Path
 import sys
 
 from game_testing.log import game_session_info
-from game_testing.cli import add_game_commands, run_game_command
+from game_testing.cli import add_game_commands, add_launch_source, run_game_command
 from game_testing.launcher import PYCHARM_PORT, find_project, launch_project_test
 from work_library.library import export_project, locate_download, resolve_download, scan_projects
 from desktop_tools.python_test import execute_local_python
 from work_library.python_packages import complete_python_packages
+from desktop_tools.project_file_backup import backup_project_file, list_project_file_backups, restore_project_file
 from desktop_tools.project_files import list_project_file_categories, list_project_files, project_text, write_project_text
 
 
@@ -27,15 +29,14 @@ def main(argv=None):
     export_scope = exporting.add_mutually_exclusive_group()
     export_scope.add_argument("--editor", action="store_true", help="导出编辑信息")
     export_scope.add_argument("--packs-only", action="store_true", help="附加包 ZIP 仅包含行为包和资源包")
-    exporting.add_argument("--strip-python", action="store_true", help="移除文档字符串与注释，可能影响依赖文档字符串的功能")
+    exporting.add_argument("--strip-python", action="store_true", help="移除 Python 注释，保留文档字符串")
     exporting.add_argument("--strip-pyc", action="store_true", help="ZIP 中省略 .pyc 文件")
     launch = commands.add_parser("launch", help="按作品 ID 启动本地游戏测试")
-    launch.add_argument("project")
+    add_launch_source(launch)
     launch.add_argument("--addon", action="append", default=[], help="地图或附加包测试额外加载的附加包 ID，可重复使用")
     launch.add_argument("--player", default="Developer", help="本地测试昵称")
     launch.add_argument("--game-exe", type=Path, help="手动指定 Minecraft.Windows.exe")
     launch.add_argument("--game-data", type=Path, help="手动指定 MinecraftPE_Netease 数据目录")
-    launch.add_argument("--no-debug", action="store_true", help="关闭本地调试与 Python 日志标记")
     launch.add_argument("--pycharm-port", type=int, nargs="?", const=PYCHARM_PORT, default=PYCHARM_PORT,
                         help="设置本地调试的 PyCharm 端口，默认 5678")
     launch.add_argument("--world-options", type=Path, help="从 JSON 文件读取本地测试世界设置")
@@ -66,6 +67,19 @@ def main(argv=None):
     write_file.add_argument("source", type=Path, help="UTF-8 文本文件")
     write_file.add_argument("--revision")
     write_file.add_argument("--position", type=int, nargs=3, metavar=("X", "Y", "Z"))
+    backup_file = file_actions.add_parser("backup", help="按原始字节备份作品内的文件")
+    backup_file.add_argument("project")
+    backup_file.add_argument("path")
+    backup_file.add_argument("--revision")
+    backups = file_actions.add_parser("backups", help="查询作品内的文件备份")
+    backups.add_argument("project")
+    backups.add_argument("--path")
+    backups.add_argument("--limit", type=int, default=50)
+    restore_file = file_actions.add_parser("restore", help="按备份 ID 还原作品文件")
+    restore_file.add_argument("project")
+    restore_file.add_argument("backup_id")
+    restore_file.add_argument("--revision")
+    restore_file.add_argument("--dry-run", action="store_true", help="校验备份并预览还原")
     add_game_commands(commands)
     args = parser.parse_args(argv)
     try:
@@ -104,8 +118,8 @@ def main(argv=None):
         if args.command == "launch":
             options = json.loads(args.world_options.read_text(encoding="utf-8-sig")) if args.world_options else None
             launched = launch_project_test(projects, args.project, location.download, args.addon, args.player,
-                                           args.game_exe, args.game_data, debug=not args.no_debug,
-                                           pycharm_port=args.pycharm_port, world_options=options)
+                                           args.game_exe, args.game_data, debug=args.debug,
+                                           pycharm_port=args.pycharm_port, world_options=options, source=args.source)
             print(json.dumps(game_session_info(launched), ensure_ascii=False))
             return
         project = find_project(projects, args.project)
@@ -116,6 +130,12 @@ def main(argv=None):
         if args.command == "files":
             if args.file_action == "list":
                 result = list_project_files(project, args.kind)
+            elif args.file_action == "backup":
+                result = backup_project_file(project, args.path, args.revision)
+            elif args.file_action == "backups":
+                result = list_project_file_backups(project, args.path, args.limit)
+            elif args.file_action == "restore":
+                result = restore_project_file(project, args.backup_id, args.revision, dry_run=args.dry_run)
             elif args.file_action == "categories":
                 result = list_project_file_categories(project)
             elif args.file_action == "read":

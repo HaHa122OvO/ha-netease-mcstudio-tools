@@ -77,6 +77,30 @@ class _NbtReader:
             raise ValueError(f"level.dat 中的 NBT 类型无效：{kind}")
 
 
+def _read_level(path):
+    """读取并校验 level.dat，返回世界根标签在数据体中的位置。"""
+    data = path.read_bytes()
+    if len(data) <= _HEADER.size:
+        raise ValueError("level.dat 缺少基岩版存档头")
+    version, length = _HEADER.unpack_from(data)
+    body = bytearray(data[_HEADER.size:])
+    reader = _NbtReader(body)
+    if length != len(body) or reader.number("<B") != _COMPOUND:
+        raise ValueError("level.dat 不是有效的基岩版存档")
+    reader.string()
+    tags = []
+    for kind, name, start in reader.tags():
+        reader.skip(kind)
+        tags.append((kind, name, start, reader.offset))
+    if reader.offset != len(body):
+        raise ValueError("level.dat 中的 NBT 数据未正确结束")
+    return version, body, tags
+
+
+def validate_level(path):
+    _read_level(path)
+
+
 def configure_level(path, *, generator=None, seed=None):
     "只更新根层的 Generator 和 RandomSeed，保留其他存档数据"
     edits = {}
@@ -87,25 +111,17 @@ def configure_level(path, *, generator=None, seed=None):
     if not edits:
         return
 
-    data = path.read_bytes()
-    if len(data) <= _HEADER.size:
-        raise ValueError("level.dat 缺少基岩版存档头")
-    version, length = _HEADER.unpack_from(data)
-    body = bytearray(data[_HEADER.size:])
-    reader = _NbtReader(body)
-    if length != len(body) or reader.number("<B") != _COMPOUND:
-        raise ValueError("level.dat 不是有效的基岩版存档")
-    reader.string()
-    for kind, name, offset in reader.tags():
-        reader.skip(kind)
+    version, body, tags = _read_level(path)
+    replacements = []
+    for kind, name, start, end in tags:
         edit = edits.pop(name, None)
         if edit is not None:
             expected, payload = edit
             if kind != expected:
                 raise ValueError(f"level.dat 中的 {name.decode('ascii')} 类型不正确")
-            body[offset:reader.offset] = payload
-    if reader.offset != len(body):
-        raise ValueError("level.dat 中的 NBT 数据未正确结束")
+            replacements.append((start, end, payload))
+    for start, end, payload in reversed(replacements):
+        body[start:end] = payload
 
     # 部分旧存档省略默认字段，补到根复合标签末尾。
     if edits:

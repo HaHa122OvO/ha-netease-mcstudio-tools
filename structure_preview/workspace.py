@@ -7,8 +7,11 @@ from tkinter import filedialog, ttk
 
 from PIL import Image, ImageDraw, ImageTk
 
+from bedrock_ui.collections import ScrollList
+from bedrock_ui.dialogs import CenteredDialog, messagebox
 from bedrock_ui.theme import BG, CARD, FIELD, FONT, INK, MUTED
 from bedrock_ui.widgets import button, dropdown, text_input
+from desktop_tools.project_file_backup import backup_project_file, list_project_file_backups, restore_project_file
 from json_ui_editor.layout import preview_font
 from json_ui_editor.model import safe_files
 from mod_editor.documents import _pack_roots
@@ -28,6 +31,7 @@ SECTION_AXES = dict(zip(SECTIONS[1:], (1, 0, 2)))
 class StructureEditor(tk.Frame):
     def __init__(self, owner, project, on_close, show_mode):
         super().__init__(owner, bg=BG)
+        self.project = project
         self.folder = Path(project.folder)
         self.on_close = on_close
         self.files, self.rows = (), {}
@@ -79,6 +83,12 @@ class StructureEditor(tk.Frame):
         self.tree.pack(fill="both", expand=True)
         self.tree.bind("<<TreeviewSelect>>", self.selected_file)
         self.term.trace_add("write", lambda *_: self.render_files())
+        backups = ttk.Frame(navigator)
+        backups.pack(fill="x", padx=6, pady=(0, 5))
+        self.backup_button = button(backups, "备份文件", self.backup_selected, state="disabled")
+        self.backup_button.pack(side="left", fill="x", expand=True, padx=(0, 3))
+        self.restore_button = button(backups, "还原备份…", self.show_backups)
+        self.restore_button.pack(side="left", fill="x", expand=True)
 
         controls = tk.Frame(center, bg=CARD, padx=5, pady=4)
         controls.pack(fill="x")
@@ -157,6 +167,7 @@ class StructureEditor(tk.Frame):
             return
         self.path = path
         self.pending = path
+        self.backup_button.state(("!disabled",))
         self.section_mode.state(("disabled",))
         self.section_depth.state(("disabled",))
         self.source_button.state(("disabled",))
@@ -182,11 +193,19 @@ class StructureEditor(tk.Frame):
                 self.loading = False
                 if self.pending is not None:
                     self.load_pending()
-                elif operation == "files":
-                    self.files = result
+                elif operation in ("files", "restored_files"):
+                    restored = None
+                    if operation == "restored_files":
+                        self.files, restored = result
+                        self.path = None
+                        self.term.set("")
+                    else:
+                        self.files = result
                     self.render_files()
                     if self.rows:
-                        self.tree.selection_set(next(iter(self.rows)))
+                        row = next((key for key, path in self.rows.items() if path == restored), next(iter(self.rows)))
+                        self.tree.selection_set(row)
+                        self.tree.see(row)
                     else:
                         self.status.set("作品行为包没有 .mcstructure 文件")
                 elif operation == "scene":
@@ -207,6 +226,20 @@ class StructureEditor(tk.Frame):
                         if not self.viewport.broken:
                             self.export_image.state(("!disabled",))
                             self.export_sheet.state(("!disabled",))
+                elif operation == "backup":
+                    self.status.set(f"已备份 · {result['backup_file']}")
+                elif operation == "backup_list":
+                    self.open_backup_picker(result)
+                elif operation == "restore":
+                    restored = self.folder / result["path"]
+                    if restored == self.path:
+                        if result["action"] == "unchanged":
+                            self.status.set("当前结构与备份一致")
+                        else:
+                            self.reload_saved_structure()
+                    else:
+                        self.status.set(f"正在打开恢复的结构 · {restored.name}")
+                        self.submit("restored_files", lambda: (self.scan(), restored))
                 elif operation == "source":
                     self.source_button.state(("!disabled",))
                     dialog = StructureSourceDialog(self.winfo_toplevel(), result, self.reload_saved_structure)
@@ -253,6 +286,50 @@ class StructureEditor(tk.Frame):
         level = round(float(value))
         self.section_status.configure(text=f"{'XYZ'[axis]} < {level} / {scene.structure.size[axis]}")
         self.viewport.set_section(axis, level)
+
+    def backup_selected(self):
+        if self.path is not None and not self.loading:
+            relative = self.path.relative_to(self.folder).as_posix()
+            self.status.set(f"正在备份 · {self.path.name}")
+            self.submit("backup", lambda: backup_project_file(self.project, relative))
+
+    def show_backups(self):
+        if not self.loading:
+            self.status.set("正在查找结构文件备份…")
+            self.submit("backup_list", lambda: list_project_file_backups(self.project, limit=500, suffix=".mcstructure"))
+
+    def open_backup_picker(self, result):
+        versions = {item["id"]: item for item in result["backups"]}
+        owner = self.winfo_toplevel()
+        if not versions:
+            self.status.set("此作品没有可用的结构文件备份")
+            return
+        dialog = CenteredDialog(owner, "还原结构文件")
+        dialog.geometry("660x375")
+        dialog.bind("<Escape>", lambda _: dialog.dismiss())
+        panel = ttk.Frame(dialog, padding=12)
+        panel.pack(fill="both", expand=True)
+        listing = ScrollList(panel, (("备份时间", 235), ("文件大小", 92), ("结构文件", 274)))
+        listing.pack(fill="both", expand=True)
+        for backup_id, item in versions.items():
+            listing.table.insert("", "end", iid=backup_id, values=(item["created_at"][:19].replace("T", " ") + " UTC",
+                                                                  f"{item['size']:,} B", item["path"]))
+        listing.table.selection_set(next(iter(versions)))
+        footer = ttk.Frame(panel)
+        footer.pack(fill="x", pady=(8, 0))
+
+        def restore():
+            selected = listing.table.selection()
+            if not selected:
+                return
+            backup_id = selected[0]
+            name = versions[backup_id]["path"]
+            if messagebox.askyesno("还原结构文件", f"还原 {name}？当前文件如有差异会先备份。", parent=dialog):
+                dialog.dismiss(lambda: self.submit("restore", lambda: restore_project_file(self.project, backup_id)))
+
+        button(footer, "还原选中的备份", restore, style="Action.TButton").pack(side="right")
+        button(footer, "取消", dialog.dismiss).pack(side="right", padx=(0, 6))
+        dialog.show()
 
     def open_structure_source(self):
         if not self.path or self.path != self.scene_path or self.loading:

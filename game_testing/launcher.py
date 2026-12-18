@@ -1,4 +1,5 @@
 "从作品库启动网易基岩版的独立测试存档"
+from contextlib import nullcontext
 import ctypes
 from hashlib import sha256
 import json
@@ -26,6 +27,7 @@ from game_testing.log import GameLogSession, LOG_ROOT, PYCHARM_ATTACH, open_game
 from game_testing.debug import DebugChannel, META_NAME, install_debug_pack
 from game_testing.options import DEFAULT_WORLD_TYPE, RULE_FLAGS, WORLD_CHOICES, WORLD_FLAGS, cppconfig_options
 from game_testing.bedrock_level import configure_level, seed_number
+from game_testing.map_source import ExternalTestMap, open_test_map
 
 ASSETS = Path(__file__).resolve().parents[1] / "game_test_assets"
 EXE_NAME = "Minecraft.Windows.exe"
@@ -96,8 +98,9 @@ def find_project(projects, identifier):
 
 
 def launch_project_test(projects, project_id, download, addon_ids=(), player="Developer", executable=None,
-                        data_root=None, debug=True, pycharm_port=PYCHARM_PORT, world_options=None):
-    project = find_project(projects, project_id)
+                        data_root=None, debug=None, pycharm_port=PYCHARM_PORT, world_options=None, *, source=None):
+    if source is not None and project_id is not None:
+        raise ValueError("作品 ID 和外部地图路径只能提供一个")
     if not isinstance(player, str) or not player.strip() or len(player.strip()) > 64:
         raise ValueError("测试昵称应为 1 到 64 个字符")
     if not isinstance(addon_ids, (list, tuple)) or len(addon_ids) > 16:
@@ -108,10 +111,14 @@ def launch_project_test(projects, project_id, download, addon_ids=(), player="De
     executable = executable or find_game_exe(download)
     if not executable:
         raise ValueError("找不到 Minecraft.Windows.exe，请在游戏测试窗口手动选择")
+    if debug is None:
+        debug = source is None
+    selected_map = open_test_map(Path(source)) if source is not None else nullcontext(find_project(projects, project_id))
     startup = GameStartup()
-    binary, world = prepare_game_test(project, executable, data_root or default_game_data_dir(), player,
-                                      [addon.folder for addon in extra], debug=debug, pycharm_port=pycharm_port,
-                                      world_options=world_options, startup=startup)
+    with selected_map as project:
+        binary, world = prepare_game_test(project, executable, data_root or default_game_data_dir(), player,
+                                          [addon.folder for addon in extra], debug=debug, pycharm_port=pycharm_port,
+                                          world_options=world_options, startup=startup)
     try:
         return start_game(binary, world, project.name, startup=startup)
     except OSError as error:
@@ -351,12 +358,13 @@ def prepare_game_test(project, executable, data_root, player, additional=(), deb
                 return ignored
 
             shutil.copytree(source, staged, ignore=ignore_map)
-            if (staged / "behavior_packs").is_dir():
-                source_pairs.append((str(source / "behavior_packs"), "behavior_packs"))
-            for kind in KINDS:
-                for manifest in (staged / kind).glob("*/manifest.json"):
-                    relative = manifest.parent.relative_to(staged)
-                    pack_sources.append((str(source / relative), relative.as_posix()))
+            if not isinstance(project, ExternalTestMap) or project.temporary is None:
+                if (staged / "behavior_packs").is_dir():
+                    source_pairs.append((str(source / "behavior_packs"), "behavior_packs"))
+                for kind in KINDS:
+                    for manifest in (staged / kind).glob("*/manifest.json"):
+                        relative = manifest.parent.relative_to(staged)
+                        pack_sources.append((str(source / relative), relative.as_posix()))
         else:
             staged.mkdir()
             shutil.copyfile(ASSETS / "level.dat", staged / "level.dat")
@@ -383,8 +391,9 @@ def prepare_game_test(project, executable, data_root, player, additional=(), deb
                 "connect": {"host": "127.0.0.1", "port": pycharm_port}, "pathMappings": mappings,
             }
             write_json(staged / PYCHARM_ATTACH, attach)
-            for ide_project in pycharm_project_roots(source, source_pairs):
-                write_pycharm_run_config(ide_project, attach, source)
+            if not isinstance(project, ExternalTestMap):
+                for ide_project in pycharm_project_roots(source, source_pairs):
+                    write_pycharm_run_config(ide_project, attach, source)
         if final.exists():
             raise FileExistsError(final)
         staged.rename(final)
@@ -435,7 +444,9 @@ class GameTestDialog:
         self.on_started = on_started
         self.detected_executable = executable
         self.game_versions = game_versions
-        preferences = read_test_preferences(project.folder)
+        external = isinstance(project, ExternalTestMap)
+        self.preferences_source = project.source if external else project.folder
+        preferences = read_test_preferences(self.preferences_source)
         saved_ids = preferences.get("addon_ids")
         saved_ids = {value.casefold() for value in saved_ids if isinstance(value, str)} if isinstance(saved_ids, list) else set()
         available = [addon for addon in addons if addon.folder != project.folder]
@@ -463,9 +474,11 @@ class GameTestDialog:
         self.executable = tk.StringVar(value=str(executable) if executable else "")
         self.data_root = tk.StringVar(value=data_root if isinstance(data_root, str) and data_root else str(default_game_data_dir()))
         self.player = tk.StringVar(value=player if isinstance(player, str) else "开发测试")
-        self.debug = tk.BooleanVar(value=debug if type(debug) is bool else True)
+        self.debug = tk.BooleanVar(value=debug if type(debug) is bool else not external)
         self.pycharm_port = tk.StringVar(value=port if isinstance(port, str) else str(PYCHARM_PORT))
         status = "每次启动会建立独立测试存档"
+        if external:
+            status += " · 使用外部地图"
         if missing_addons:
             status += f" · 有 {len(missing_addons)} 个上次选择的附加包未找到"
         self.status = tk.StringVar(value=status)
@@ -735,7 +748,7 @@ class GameTestDialog:
         self.startup_bar.configure(mode="indeterminate")
         self.startup_bar.start(30)
         try:
-            save_test_preferences(self.project.folder, self.launch_preferences)
+            save_test_preferences(self.preferences_source, self.launch_preferences)
         except OSError as save_error:
             messagebox.showwarning("测试配置", f"游戏已启动，保存本次设置失败：{save_error}", parent=self.window)
         self.poll_startup()
@@ -757,6 +770,8 @@ class GameTestDialog:
 
         def notify_started():
             self.busy = False
+            if isinstance(self.project, ExternalTestMap):
+                self.project.close()
             self.on_started(session)
 
         self.window.dismiss(notify_started)
@@ -765,4 +780,4 @@ class GameTestDialog:
         if self.started_session is not None:
             self.open_session_logs()
         elif not self.busy:
-            self.window.dismiss()
+            self.window.dismiss(self.project.close if isinstance(self.project, ExternalTestMap) else None)

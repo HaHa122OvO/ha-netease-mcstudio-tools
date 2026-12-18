@@ -71,6 +71,7 @@ COMPONENT_HINTS = {
     ("状态效果", "minecraft:particle_color"): "状态粒子使用 RGB 三个整数，每项为 0 至 255。",
     ("状态效果", "minecraft:icon"): "选择 textures/ui 下的 *_effect.png，配置中保存去掉 _effect 后的名称。",
     ("物品", "minecraft:icon"): "使用 item_texture.json 中声明的贴图键。",
+    ("物品", "netease:cooldown"): "冷却时长支持整数和小数，例如 0.5。",
     ("物品", "netease:weapon"): "定义工具类型、挖掘等级、速度、攻击伤害和附魔能力。",
     ("方块", "minecraft:block_light_emission"): "旧版方块亮度为 0 至 1。",
     ("方块", "minecraft:light_emission"): "方块发光等级为 0 至 15。",
@@ -79,13 +80,78 @@ COMPONENT_HINTS = {
 
 BOOK_PAGE_TYPES = {"entityPage": "生物页", "highlightPage": "轮播物品页", "imagePage": "图片页",
                    "tableRecipePage": "合成配方页", "textPage": "文本页"}
-BOOK_PAGE_FIELDS = {
-    "imagePage": {"image": "", "imageSize": [80.0, 80.0], "info": ""},
-    "highlightPage": {"itemData": [], "itemSize": [30.0, 30.0], "info": ""},
-    "tableRecipePage": {"recipeId": "", "recipeShapeId": "", "tag": "crafting_table",
-                        "recipeSize": [90.0, 48.0], "aux": 0, "info": ""},
-    "entityPage": {"entity": {"name": "", "offset": [0.0, 0.0]}, "entitySize": [100.0, 100.0], "info": ""},
+BOOK_PART_FIELDS = {
+    "isLocked": ("是否锁定", False, "锁定后无法打开这个目录或章节。"),
+    "lockIcon": ("锁定图标", "", "锁定状态使用的贴图路径。留空时使用默认图标。"),
+    "lockMsg": ("锁定信息", "", "点击被锁定的目录或章节时显示的提示。"),
+    "sortnum": ("排列优先级", 0, "数值越小，排列越靠前。"),
 }
+BOOK_DIRECTORY_FIELDS = {
+    "title": ("目录标题", "", "显示在目录首页和上级列表中的标题。"),
+    "content": ("目录文本", "", "目录首页显示的正文。"),
+    "contentTextSize": ("目录文本字号", 10, "目录首页正文字号。"),
+    "icon": ("目录图标", "", "填入资源包中的贴图路径，例如 textures/items/apple。"),
+    "parent": ("父目录 JSON 名称", "", "选择上级目录。留空表示一级目录。"),
+    **BOOK_PART_FIELDS,
+}
+BOOK_CHAPTER_FIELDS = {
+    "title": ("章节标题", "", "显示在所属目录中的章节标题。"),
+    "icon": ("章节图标", "", "填入资源包中的贴图路径，例如 textures/ui/chapter。"),
+    "parent": ("所属目录 JSON 名称", "", "章节需要指定所属目录。"),
+    "pages": ("页面列表", [], "按列表顺序显示页面。使用旁边的加号继续添加。"),
+    **BOOK_PART_FIELDS,
+}
+BOOK_PAGE_FIELDS = {
+    "type": ("页面类型", "textPage", "选择文本、图片、轮播物品、合成配方或生物页。"),
+    "subtitle": ("页面标题", "", "留空时内容从页面顶端开始。"),
+    "content": ("内容文本", "", "显示在页面上的正文，支持格式化文本。"),
+    "contentTextSize": ("内容文本字号", 10, "页面正文字号。"),
+    "image": ("图片", "", "图片页使用的资源包贴图路径。"),
+    "imageSize": ("图片大小", [80.0, 80.0], "图片页中显示的宽度和高度。"),
+    "info": ("备注文本", "", "显示在插图、轮播物品、合成配方或实体下方。"),
+    "itemSize": ("物品显示大小", [30.0, 30.0], "轮播物品页中物品的显示尺寸。"),
+    "itemData": ("轮播物品列表", [], "按顺序填写要轮播的物品。"),
+    "recipeId": ("合成配方标识符", "", "合成页的配方标识符，通常使用产物的标识符。"),
+    "recipeShapeId": ("配方 JSON 标识符", "", "对应配方 JSON 中的 identifier。"),
+    "tag": ("配方标签", "crafting_table", "对应配方 JSON 中的配方类型标签。"),
+    "recipeSize": ("配方显示大小", [90.0, 48.0], "合成页中配方的显示尺寸。"),
+    "aux": ("合成物品附加值", 0, "指定产物的 AuxValue。"),
+    "entitySize": ("实体显示大小", [100.0, 100.0], "生物页中实体预览的显示尺寸。"),
+    "entity": ("实体显示信息", {"name": "", "offset": [0.0, 0.0]}, "填写要展示的实体及其偏移。"),
+}
+BOOK_ENTITY_FIELDS = {
+    "name": ("实体标识符", "", "填写原版或自定义实体的标识符。"),
+    "offset": ("显示偏移", [0.0, 0.0], "调整实体预览的横向和纵向位置。"),
+    "molang_dict": ("Molang 表达式", {}, "指定实体预览所使用的 Molang 变量。"),
+}
+BOOK_ITEM_FIELDS = {
+    "item": ("物品标识符", "", "填写原版或自定义物品的标识符。"),
+    "data": ("物品附加值", 0, "指定轮播物品的 AuxValue。"),
+}
+BOOK_VECTOR_KEYS = ("imageSize", "itemSize", "recipeSize", "entitySize")
+
+
+def book_fields(role, path):
+    if not path:
+        if role == "目录":
+            return BOOK_DIRECTORY_FIELDS
+        if role == "章节":
+            return BOOK_CHAPTER_FIELDS
+    if path[:1] == ("pages",):
+        if len(path) == 2:
+            return BOOK_PAGE_FIELDS
+        if len(path) == 3 and path[-1] == "entity":
+            return BOOK_ENTITY_FIELDS
+        if len(path) == 4 and path[-2] == "itemData":
+            return BOOK_ITEM_FIELDS
+    return {}
+
+
+def book_vector(path):
+    return path[:1] == ("pages",) and (
+        len(path) == 3 and path[-1] in BOOK_VECTOR_KEYS or path[2:] == ("entity", "offset"))
+
+
 COMMAND_ARGS = ("args", *(f"args{index}" for index in range(1, 10)))
 COMMAND_TYPES = {
     "int": "整数", "float": "浮点数", "bool": "布尔值", "str": "字符串", "target": "目标",
@@ -105,7 +171,10 @@ RENDER_LAYERS = {"opaque": "不透明", "alpha": "全透明", "blend": "半透�
 USE_ANIMATIONS = {"eat": "进食", "drink": "饮用", "bow": "弓", "block": "盾挡", "camera": "相机",
                   "crossbow": "弩", "brush": "刷子"}
 
+COOLDOWN_FIELDS = {"category": "use", "duration": 0.0}
+
 COMPONENT_FIELD_DEFAULTS = {
+    "netease:cooldown": COOLDOWN_FIELDS,
     "netease:weapon": {"type": "sword", "level": 0, "speed": 0, "attack_damage": 0, "enchantment": 0},
     "netease:armor": {"armor_slot": 0, "defense": 0, "enchantment": 0, "toughness": 0.0, "knockback_resistance": 0.0},
     "netease:frame_anim_in_scene": {"texture_path": "", "ticks_per_frame": 1},
@@ -174,6 +243,16 @@ def color_style(kind, path):
     if kind == "方块" and "minecraft:map_color" in path and path[-1] in ("minecraft:map_color", "color"):
         return "hex"
     return ""
+
+
+def accepts_decimal(kind, path):
+    if kind == "书本" and path and type(path[-1]) is int:
+        return book_vector(path[:-1])
+    return kind == "物品" and path[-2:] == ("netease:cooldown", "duration")
+
+
+def can_append_array(kind, path):
+    return not (color_style(kind, path) == "rgb" or kind == "书本" and book_vector(path))
 
 
 def numeric_range(kind, path):

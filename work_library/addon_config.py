@@ -1,4 +1,6 @@
 "附加包本地配置、版本和 UUID 变更"
+from datetime import datetime
+import json
 import tkinter as tk
 from tkinter import ttk
 from uuid import UUID
@@ -17,6 +19,11 @@ def project_metadata(project, filename):
     if not isinstance(data, dict):
         raise ValueError(f"配置格式异常：{path.name}")
     return data
+
+
+def is_map_save(folder):
+    level = folder / "level.dat"
+    return not linked(folder) and not linked(level) and level.is_file()
 
 
 def next_pack_version(version):
@@ -103,7 +110,15 @@ def save_addon_configuration(project, rename, selected, randomize):
                 data[key] = rename
                 edits[path] = original, data
         if not renamed:
-            raise ValueError("没有找到可以保存作品名称的配置文件")
+            if edits or not is_map_save(project):
+                raise ValueError("没有找到可以保存作品名称的配置文件")
+            from mod_editor.documents import Configuration, Document
+
+            record = Configuration(project / "work.mcscfg", project, project, "其他 JSON", "工程", project.name)
+            metadata = {"UID": project.name, "Name": rename, "Type": 1,
+                        "UpdateTime": datetime.now().strftime("%m/%d/%Y %H:%M:%S")}
+            Document(record, json.dumps(metadata, ensure_ascii=False, indent=2) + "\n").save()
+            return None
     documents = [(path, original, data) for path, (original, data) in edits.items()]
     return commit_configuration(project, documents, backup_parent=project.parent / ".ha-addon-config-backups",
                                 create_backup=not randomize)

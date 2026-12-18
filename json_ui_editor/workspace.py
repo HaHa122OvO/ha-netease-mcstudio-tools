@@ -13,9 +13,9 @@ from tkinter import ttk
 from PIL import Image, ImageGrab, ImageOps, ImageTk
 
 from bedrock_ui.dialogs import ask_text, colorchooser, messagebox
-from bedrock_ui.theme import BG, CARD, FIELD, FONT, INK, MUTED
+from bedrock_ui.theme import BG, CARD, FIELD, FONT, HIGHLIGHT, INK, MUTED
 from bedrock_ui.widgets import button, checkbox, dropdown, slider, text_input
-from mod_editor.documents import UI_CONFIG_STEMS, Configuration, Document, linked, parse_jsonc
+from mod_editor.documents import JSON_LEX, UI_CONFIG_STEMS, Configuration, Document, linked, parse_jsonc, value_span
 from mod_editor.editor import EditorDialog, source_area
 
 from .layout import ANCHORS, PREVIEW_BINDINGS, PREVIEW_VARIABLES, effective, layout, vector, visual_value
@@ -127,6 +127,87 @@ def parse_source(source):
     return data
 
 
+def indentation(source, offset):
+    line = source.rfind("\n", 0, offset) + 1
+    return re.match(r"[ \t]*", source[line:offset]).group()
+
+
+def relocate_control(raw, source_path, target_path, inherit_children):
+    "移动控件源码，保留其余 JSONC 内容。"
+    newline = "\r\n" if "\r\n" in raw else "\n"
+    data, clean = parse_jsonc(raw)
+    index, name = source_path[-2:]
+    source_list = source_path[:-2]
+    entry = obj_at(data, source_path[:-1])
+    remove_item = len(entry) == 1
+    edits = []
+
+    if remove_item:
+        container = source_list
+        start, end = value_span(clean, source_path[:-1])
+        previous = index - 1 if index else None
+        member = raw[start:end]
+    else:
+        container = source_path[:-1]
+        keys = list(entry)
+        position = keys.index(name)
+        previous = keys[position - 1] if position else None
+        value_start, end = value_span(clean, source_path)
+        boundary = value_span(clean, (*container, previous))[1] if previous is not None else value_span(clean, container)[0] + 1
+        start = next(token.start() for token in JSON_LEX.finditer(clean, boundary, value_start)
+                     if token.group().startswith('"'))
+        member = "{" + raw[start:end] + "}"
+
+    edits.append((start, end, ""))
+    comma = next((token for token in JSON_LEX.finditer(raw, end) if not token.group().startswith(("//", "/*"))), None)
+    if comma and comma.group() == ",":
+        edits.append((comma.start(), comma.end(), ""))
+    elif previous is not None:
+        before = value_span(clean, (*container, previous))[1]
+        separator = clean.index(",", before, start)
+        edits.append((separator, separator + 1, ""))
+
+    target = obj_at(data, target_path)
+    key = "modifications" if inherit_children else "controls"
+    children = target.get(key, [])
+    if not isinstance(children, list):
+        raise ValueError(f"{key} \u5e94\u4e3a\u6570\u7ec4")
+    child_path = (key, len(children), "value", 0, name) if inherit_children else (key, len(children), name)
+    insert_path = (*target_path, key) if key in target else target_path
+    opening, closing = value_span(clean, insert_path)
+    closing -= 1
+    parent_indent = indentation(raw, closing)
+    child_indent = parent_indent + ("\t" if "\t" in parent_indent else "    ")
+
+    old_indent = indentation(raw, start)
+    lines = member.splitlines()
+    member = lines[0] + "".join(newline + child_indent + line.removeprefix(old_indent) for line in lines[1:])
+    if inherit_children:
+        member = '{"array_name": "controls", "operation": "insert_back", "value": [' + member + ']}'
+    if key not in target:
+        member = f'"{key}": [{member}]'
+
+    parent = obj_at(data, insert_path)
+    if parent:
+        last = next(reversed(parent)) if isinstance(parent, dict) else len(parent) - 1
+        last_end = value_span(clean, (*insert_path, last))[1]
+        if "," not in (token.group() for token in JSON_LEX.finditer(raw, last_end, closing)):
+            edits.append((last_end, last_end, ","))
+    line_start = raw.rfind("\n", opening, closing) + 1
+    if line_start > opening and not raw[line_start:closing].strip():
+        edits.append((line_start, line_start, child_indent + member + newline))
+    else:
+        edits.append((closing, closing, newline + child_indent + member + newline + parent_indent))
+
+    for first, last, text in sorted(reversed(edits), key=lambda edit: edit[:2], reverse=True):
+        raw = raw[:first] + text + raw[last:]
+
+    depth = len(source_list)
+    if remove_item and target_path[:depth] == source_list and target_path[depth] > index:
+        target_path = (*target_path[:depth], target_path[depth] - 1, *target_path[depth + 1:])
+    return raw, (*target_path, *child_path)
+
+
 class JsonUiEditor(tk.Frame):
     def __init__(self, parent, project, on_close, sessions, switch=None, structure=None):
         super().__init__(parent, bg=BG)
@@ -134,6 +215,9 @@ class JsonUiEditor(tk.Frame):
         self.switch, self.structure = switch, structure
         self.assets = self.document = self.data = self.root_node = self.selected = None
         self.file_rows, self.node_rows = {}, {}
+        self.tree_drag = None
+        self.drag_target = ""
+        self.drag_active = False
         self.results = Queue()
         self.parse_job = self.frame_job = self.animation_start = None
         self.bindings = {}
@@ -199,6 +283,11 @@ class JsonUiEditor(tk.Frame):
         self.root_picker.bind("<<ComboboxSelected>>", lambda _: self.rebuild())
         self.tree = self.tree_in(hierarchy)
         self.tree.bind("<<TreeviewSelect>>", self.choose_tree)
+        self.tree.bind("<ButtonPress-1>", self.start_tree_drag)
+        self.tree.bind("<B1-Motion>", self.update_tree_drag)
+        self.tree.bind("<ButtonRelease-1>", self.finish_tree_drag)
+        self.tree.bind("<Escape>", self.cancel_tree_drag)
+        self.tree.tag_configure("drop_target", background=HIGHLIGHT, foreground="#172113")
         actions = tk.Frame(hierarchy, bg=CARD)
         actions.pack(fill="x", padx=5, pady=3)
         for label, callback in (("名称／继承", self.rename), ("复制", self.duplicate), ("删除", self.remove)):
@@ -445,6 +534,7 @@ class JsonUiEditor(tk.Frame):
 
 
     def rebuild(self, selected_path=None):
+        self.cancel_tree_drag()
         opened = {node.path for row, node in self.node_rows.items() if node.path and self.tree.item(row, "open")}
         if selected_path is None and self.selected:
             selected_path = self.selected.path
@@ -489,6 +579,86 @@ class JsonUiEditor(tk.Frame):
             self.inspector.yview_moveto(0)
             self.draw_properties()
             self.draw_preview()
+
+    def start_tree_drag(self, event):
+        self.cancel_tree_drag()
+        node = self.node_rows.get(self.tree.identify_row(event.y))
+        if node and node.path and len(node.path) > 1 and "indicator" not in self.tree.identify_element(event.x, event.y):
+            self.tree_drag = node.path, event.x, event.y
+
+    def valid_drop_parent(self, path, parent):
+        if not parent or not parent.path or parent.path[:len(path)] == path:
+            return False
+        original_parent = path[:-5] if path[-3] == "value" else path[:-3]
+        return parent.path != original_parent
+
+    def update_tree_drag(self, event):
+        if self.tree_drag is None:
+            return
+        path, x, y = self.tree_drag
+        if not self.drag_active and max(abs(x - event.x), abs(y - event.y)) < 5:
+            return
+        self.drag_active = True
+        self.tree.configure(cursor="fleur")
+        height = self.tree.winfo_height()
+        if 0 <= event.x < self.tree.winfo_width() and (event.y < 0 or event.y >= height):
+            self.tree.yview_scroll(-1 if event.y < 0 else 1, "units")
+        row = self.tree.identify_row(event.y) if 0 <= event.x < self.tree.winfo_width() and 0 <= event.y < height else ""
+        parent = self.node_rows.get(row)
+        self.highlight_drop(row if self.valid_drop_parent(path, parent) else "")
+        return "break"
+
+    def highlight_drop(self, row):
+        if row == self.drag_target:
+            return
+        if self.drag_target:
+            self.tree.item(self.drag_target, tags=())
+        self.drag_target = row
+        if row:
+            self.tree.item(row, tags=("drop_target",))
+
+    def cancel_tree_drag(self, _event=None):
+        self.highlight_drop("")
+        if self.drag_active:
+            self.tree.configure(cursor="")
+        self.tree_drag = None
+        self.drag_active = False
+
+    def finish_tree_drag(self, event):
+        if self.tree_drag is None or not self.drag_active:
+            self.cancel_tree_drag()
+            return
+        path = self.tree_drag[0]
+        row = self.tree.identify_row(event.y) if (0 <= event.x < self.tree.winfo_width()
+                                                  and 0 <= event.y < self.tree.winfo_height()) else ""
+        parent = self.node_rows.get(row)
+        self.cancel_tree_drag()
+        if self.valid_drop_parent(path, parent):
+            self.move_tree_control(path, parent)
+        elif row:
+            self.status.set("\u8bf7\u9009\u62e9\u5176\u4ed6\u53ef\u7f16\u8f91\u7684\u7236\u63a7\u4ef6")
+        return "break"
+
+    def move_tree_control(self, path, parent):
+        raw = self.editor_source()
+        if raw != self.document.source:
+            if self.refresh():
+                self.status.set("\u63a7\u4ef6\u7ed3\u6784\u5df2\u66f4\u65b0\uff0c\u8bf7\u91cd\u65b0\u62d6\u52a8")
+            return
+        name = path[-1].split("@", 1)[0]
+        if any(child.key.split("@", 1)[0] == name or child.name == name for child in parent.children):
+            self.status.set("\u76ee\u6807\u5df2\u6709\u540c\u540d\u5b50\u63a7\u4ef6")
+            return
+        try:
+            target = obj_at(self.data, parent.path)
+            inherit_children = "controls" not in target and "@" in parent.key
+            updated, moved = relocate_control(raw, path, parent.path, inherit_children)
+            obj_at(parse_source(updated), moved)
+        except (ValueError, KeyError, IndexError, TypeError, RecursionError) as error:
+            self.status.set(f"\u79fb\u52a8\u5931\u8d25 \u00b7 {error}")
+            return
+        self.replace_source(raw, updated)
+        self.refresh(moved)
 
     def choose_canvas(self, node):
         for row, candidate in self.node_rows.items():
@@ -601,7 +771,12 @@ class JsonUiEditor(tk.Frame):
             return f"{before.count(chr(10)) + 1}.{len(column.encode('utf-16-le')) // 2}"
 
         self.code.edit_separator()
-        self.code.replace(index(prefix), index(len(raw) - tail), updated[prefix:len(updated) - tail])
+        separators = self.code.cget("autoseparators")
+        self.code.configure(autoseparators=False)
+        try:
+            self.code.replace(index(prefix), index(len(raw) - tail), updated[prefix:len(updated) - tail])
+        finally:
+            self.code.configure(autoseparators=separators)
         self.code.edit_separator()
         self.code.edit_modified(False)
         self.code._cancel()

@@ -34,9 +34,18 @@
 
 ## 本地测试与 MCP
 
+- **临时测试地图**可以从「作品库 → 测试本地地图」选择 ZIP、MCWORLD 或文件夹。校验通过后会打开原有测试窗口，保留地图启用的模组，并创建独立测试存档。
 - **游戏测试**使用本机安装的网易 Minecraft Studio 和游戏开发端。可以在「游戏日志」查看测试输出。退出当前存档后，可通过「加入游戏」选择同一游戏数据目录下的其他存档。
 - **本机 MCP**在「开发工具」中启用，再点「复制 MCP 连接配置」。MCP 客户端可查询作品和读写受支持的游戏文件。补全 Python 包使用 `complete_python_packages`，传入作品 ID，加上 `preview: true` 可预览。
 - **执行 Python**可以运行本地脚本并查看输出。性能监测的 Tracy 采样需要本机的 `tracy-capture.exe` 和 `tracy-csvexport.exe`，可把所在目录加入 PATH，或设置 `MCSTUDIO_TRACY_DIR`。 [Tracy Profiler 0.11.1](https://github.com/wolfpld/tracy/releases/tag/v0.11.1)
+
+从命令行测试指定地图可运行：
+
+~~~powershell
+.\哈哈开发菜单-公开版.exe launch --source "D:\地图.zip"
+~~~
+
+MCP 的 `launch_game_test` 接受 `source`，可传入 ZIP、MCWORLD 或地图文件夹的绝对路径。使用作品 ID 则传入 `id`。MCP 与命令行也支持按文件备份、查看备份和还原，覆盖前会自动备份当前版本。
 
 ## 从源码运行与构建
 

@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 
 from .documents import BODY_KEYS, parse_jsonc, read_source
-from .field_metadata import BOOK_PAGE_FIELDS, COMMAND_ARGS, COMPONENT_FIELD_DEFAULTS, COMPONENT_HINTS, COMPONENT_NAMES, FIELD_NAMES, command_arg
+from .field_metadata import COMMAND_ARGS, COOLDOWN_FIELDS, COMPONENT_FIELD_DEFAULTS, COMPONENT_HINTS, COMPONENT_NAMES, FIELD_NAMES, command_arg
 
 MCS_CATALOG = Path("C:/MCStudioDownload/MCX64Editor/Res/MC/EntityDoc.json")
 VANILLA_ENTITIES = Path("C:/MCStudioDownload/game/MinecraftPE_Netease/3.10.0.467018/data/behavior_packs/vanilla/entities")
@@ -52,6 +52,7 @@ BUILTIN = {
         "minecraft:food": ("食物", {"nutrition": 4, "saturation_modifier": 0.3}),
         "minecraft:tags": ("物品标签", {"tags": []}),
         "netease:allow_offhand": ("允许副手使用", {"value": True}),
+        "netease:cooldown": ("冷却", COOLDOWN_FIELDS),
         "netease:fire_resistant": ("防火", {"value": True}),
         "netease:customtips": ("自定义提示", {"value": ""}),
     },
@@ -195,7 +196,8 @@ class ComponentCatalog:
                 result.setdefault(key, Component(FIELD_NAMES.get(key, key), value))
             for key, value in self.fields.get((kind, legacy, component_key), {}).items():
                 if key in result:
-                    result[key].default = value
+                    if not (kind == "物品" and component_key == "netease:cooldown" and key == "duration"):
+                        result[key].default = value
                 else:
                     result[key] = Component(FIELD_NAMES.get(key) or NAMES.get(key, key), value)
         return result
@@ -211,21 +213,12 @@ def is_legacy(data, kind):
     return parts < ((1, 19, 40) if kind == "方块" else (1, 16))
 
 
-def field_defaults(kind, path, current=None):
+def field_defaults(kind, path):
     if not path and kind == "自定义命令":
         return {"format_version": "0.0.1", "name": "", "description": "", "requires_cheats": False,
                 "permission_level": "game_directors", **{key: [] for key in COMMAND_ARGS}}
     if kind == "自定义命令" and command_arg(path):
         return {"name": "", "type": "target", "default": None}
-    if kind == "书本" and path and path[0] == "pages":
-        if len(path) == 2:
-            page_type = current.get("type") if isinstance(current, dict) else None
-            variant = BOOK_PAGE_FIELDS.get(page_type, {}) if isinstance(page_type, str) else {}
-            return {"type": "textPage", "subtitle": "", "content": "", "contentTextSize": 10, **variant}
-        if path[-1] == "entity":
-            return {"name": "", "offset": [0.0, 0.0], "molang_dict": {}}
-        if len(path) == 4 and path[-2] == "itemData":
-            return {"item": "", "data": 0}
     if kind == "物品分页" and path and path[0] == "category":
         return {"name": "", "labelText": "", "icon": ""}
     return {}

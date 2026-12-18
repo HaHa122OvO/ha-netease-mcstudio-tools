@@ -1,6 +1,7 @@
 "仅在导出包内清理 Python 源码的注释及文档字符串"
 import ast
 import codecs
+from dataclasses import dataclass
 from io import BytesIO, StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -35,6 +36,21 @@ ASCII_NOTICE = (
     "# Copyright Ha Group. Unauthorized reproduction, distribution or use may incur legal liability.\n"
 )
 COOKIE = re.compile(r"^[ \t\f]*#.*?coding[:=][ \t]*([-\w.]+)")
+
+
+@dataclass(frozen=True)
+class PythonCleanup:
+    comments: bool = False
+    docstrings: bool = False
+    protect_docstrings: bool = True
+    excluded: frozenset[str] = frozenset()
+
+
+DOCSTRING_REFERENCES = re.compile(rb"\b(?:__doc__|getdoc|register_command_effect|bind_command_function)\b")
+
+
+def captures_docstrings(source):
+    return DOCSTRING_REFERENCES.search(source) is not None
 
 
 def python3_docs(text, lines):
@@ -87,12 +103,14 @@ def legacy_docs(text):
         yield (first.lineno, first.column), end, module
 
 
-def strip_python_source(raw):
+def strip_python_source(raw, *, comments=True, docstrings=False):
+    if not comments and not docstrings:
+        return raw
     encoding, _ = tokenize.detect_encoding(BytesIO(raw).readline)
     text = raw.decode(encoding)
     newline = "\r\n" if "\r\n" in text else "\n"
     text = text.replace("\r\n", "\n").replace("\r", "\n")
-    lines = text.splitlines(keepends=True) or [""]
+    lines = StringIO(text).readlines() or [""]
     offsets = [0]
     for line in lines:
         offsets.append(offsets[-1] + len(line))
@@ -102,11 +120,17 @@ def strip_python_source(raw):
         return offsets[row - 1] + column
 
     try:
-        docs = list(python3_docs(text, lines))
+        if docstrings:
+            docs = list(python3_docs(text, lines))
+        else:
+            ast.parse(text)
+            docs = ()
         legacy = False
     except SyntaxError:
         docs = list(legacy_docs(text))
         legacy = True
+        if not docstrings:
+            docs = ()
     edits = []
     for start, end, module in docs:
         a, b = offset(start), offset(end)
@@ -124,15 +148,16 @@ def strip_python_source(raw):
             break
     else:
         header_lines = min(header_lines, len(lines))
-    for item in tokenize.generate_tokens(StringIO(text).readline):
-        if item.type != tokenize.COMMENT:
-            continue
-        line = item.start[0]
-        if line <= header_lines and (COOKIE.match(lines[line - 1]) or lines[line - 1].startswith("#!")):
-            continue
-        at = offset(item.start)
-        if not any(a <= at < b for a, b, _ in edits):
-            edits.append((at, offset(item.end), ""))
+    if comments:
+        for item in tokenize.generate_tokens(StringIO(text).readline):
+            if item.type != tokenize.COMMENT:
+                continue
+            line = item.start[0]
+            if line <= header_lines and (COOKIE.match(lines[line - 1]) or lines[line - 1].startswith("#!")):
+                continue
+            at = offset(item.start)
+            if not any(a <= at < b for a, b, _ in edits):
+                edits.append((at, offset(item.end), ""))
     notice = NOTICE
     try:
         notice.encode(encoding)
