@@ -4,7 +4,7 @@ from pathlib import Path
 import os
 import re
 
-from .documents import linked, parse_jsonc, read_source
+from .documents import CHINESE_LANGUAGE, IDENTIFIER, MUSIC, language_entries, linked, parse_jsonc, read_source
 from .field_metadata import ITEM_CATEGORIES
 
 VANILLA_SOUNDS = Path("C:/MCStudioDownload/game/MinecraftPE_Netease/3.10.0.467018/data/resource_packs/vanilla/sounds.json")
@@ -41,11 +41,21 @@ class ProjectAssets:
     def __init__(self, packs=(), files=()):
         self.values = defaultdict(dict)
         self.texture_files = defaultdict(dict)
+        self.definition_paths = defaultdict(dict)
         self.chinese_names = {}
+        self.command_names = {record.path: record.display_name for record in files if record.kind == "自定义命令"}
         for pack, side in packs:
             if side == "resource_packs":
                 self.collect_resource_pack(pack)
             else:
+                for path in walk_files(pack / "structures"):
+                    if path.suffix.casefold() == ".mcstructure":
+                        relative = path.relative_to(pack / "structures").with_suffix("")
+                        namespace, name = ((relative.parts[0], "/".join(relative.parts[1:]))
+                                           if len(relative.parts) > 1 else ("mystructure", relative.name))
+                        key = f"{namespace}:{name}"
+                        if IDENTIFIER.fullmatch(key):
+                            self.values["结构文件"][key] = path.relative_to(pack).as_posix()
                 for path in walk_files(pack / "loot_tables"):
                     if path.suffix.lower() == ".json":
                         name = path.relative_to(pack).as_posix()
@@ -65,6 +75,10 @@ class ProjectAssets:
             identifier = f"geometry.humanoid.armor.{name}"
             self.values["geometry"][identifier] = identifier
         for record in files:
+            if record.kind in ("物品", "方块", "结构池") and not record.error and IDENTIFIER.fullmatch(record.identifier):
+                label = self.localized_name((record,)) or record.identifier
+                group = "结构池" if record.kind == "结构池" else "物品标识符"
+                self.values[group].setdefault(record.identifier, label)
             if record.kind not in ("物品分页", "模型", "动画", "动画控制器", "渲染控制器", "声音") or record.error:
                 continue
             try:
@@ -83,6 +97,8 @@ class ProjectAssets:
 
     def localized_name(self, records):
         record = records[0]
+        if record.kind == "自定义命令":
+            return self.command_names.get(record.path, record.display_name)
         formats = NAME_KEYS.get(record.kind)
         if not formats:
             return ""
@@ -91,29 +107,42 @@ class ProjectAssets:
             if CHINESE.search(name):
                 return name
         keys = (*explicit, *(pattern.format(record.identifier) for pattern in formats))
-        resource_packs = dict.fromkeys(item.pack for item in records if item.pack in self.chinese_names)
-        for pack in (*resource_packs, *(pack for pack in self.chinese_names if pack not in resource_packs)):
-            names = self.chinese_names[pack]
+        for pack in self.language_packs(records):
             for key in keys:
-                if key in names:
-                    return names[key]
+                value = self.chinese_names[pack].get(key, "").strip()
+                if CHINESE.search(value):
+                    return value
         return ""
 
-    def collect_resource_pack(self, pack):
+    def language_packs(self, records):
+        matching = dict.fromkeys(item.pack for item in records if item.pack in self.chinese_names)
+        return tuple(dict.fromkeys((*matching, *self.chinese_names)))
+
+    def language_target(self, records):
+        record = records[0]
+        formats = NAME_KEYS.get(record.kind)
+        if not formats or not IDENTIFIER.fullmatch(record.identifier):
+            return None
+        # 显示组件若提供显式名称，仅编辑它实际引用的语言键。
+        explicit = next((item.display_name for item in records if item.display_name), "")
+        keys = (explicit,) if explicit else tuple(pattern.format(record.identifier) for pattern in formats)
+        for pack in self.language_packs(records):
+            for key in keys:
+                if key in self.chinese_names[pack]:
+                    return pack, key
+        return None
+
+    def collect_language(self, pack):
         lang = pack / "texts" / "zh_CN.lang"
-        if not linked(lang.parent) and not linked(lang):
-            try:
-                names = {}
-                for line in read_source(lang).splitlines():
-                    if line.lstrip().startswith("#"):
-                        continue
-                    key, separator, value = line.partition("=")
-                    value = value.partition("\t#")[0].strip()
-                    if separator and CHINESE.search(value):
-                        names[key.strip()] = value
-                self.chinese_names[pack] = names
-            except (OSError, ValueError):
-                pass
+        if linked(lang.parent) or linked(lang):
+            return
+        try:
+            self.chinese_names[pack] = language_entries(read_source(lang))
+        except (OSError, ValueError):
+            self.chinese_names.pop(pack, None)
+
+    def collect_resource_pack(self, pack):
+        self.collect_language(pack)
         for path in walk_files(pack / "sounds"):
             if path.suffix.lower() in (".ogg", ".wav", ".fsb", ".mp3"):
                 relative = path.relative_to(pack)
@@ -153,6 +182,7 @@ class ProjectAssets:
             for key in data:
                 if key.startswith("geometry."):
                     self.values["geometry"][key] = record.relative
+                    self.definition_paths["geometry", key][record.pack] = record.path
             definitions = data.get("minecraft:geometry")
             if isinstance(definitions, list):
                 for item in definitions:
@@ -160,17 +190,27 @@ class ProjectAssets:
                     identifier = description.get("identifier") if isinstance(description, dict) else None
                     if isinstance(identifier, str):
                         self.values["geometry"][identifier] = record.relative
+                        self.definition_paths["geometry", identifier][record.pack] = record.path
             return
         group = {"动画": "animations", "动画控制器": "animation_controllers",
                  "渲染控制器": "render_controllers", "声音": "sound_definitions"}[record.kind]
         entries = data.get(group)
+        if entries is None and group == "sound_definitions" and record.path.stem.casefold() == "sound_definitions":
+            entries = {key: value for key, value in data.items() if isinstance(value, dict) and "sounds" in value}
         if isinstance(entries, dict):
             for key in entries:
                 self.values[group][key] = record.relative
+                if group == "render_controllers":
+                    self.definition_paths[group, key][record.pack] = record.path
+
+    def definition_path(self, group, name, preferred_pack):
+        """查询几何或渲染控制器已有的索引，不重复扫描资源包。"""
+        paths = self.definition_paths.get((group, name), {})
+        return paths.get(preferred_pack) or next(iter(paths.values()), None)
 
     def preview(self, record, path, value):
         "将贴图字段的别名解析到实际图片。"
-        if not path:
+        if not path or record.kind == CHINESE_LANGUAGE:
             return None
         kind, key = record.kind, path[-1]
         group = None
@@ -206,9 +246,17 @@ class ProjectAssets:
         return None
 
     def choices(self, kind, path, current, *, scoped=False):
-        if not path:
+        if not path or kind == CHINESE_LANGUAGE:
             return {}
         key = path[-1]
+        if kind == "物品分组" and (key == "icon" or "list" in path and type(key) is int):
+            return self.values["物品标识符"]
+        if kind == "结构池" and key in ("path", "end_pool"):
+            return self.values["结构文件"] if key == "path" else {"minecraft:empty": "空结构池", **self.values["结构池"]}
+        if kind == "大型特征生成" and key == "place_pool":
+            return self.values["结构池"]
+        if kind == MUSIC and key == "event_name":
+            return self.values["sound_definitions"]
         if kind == "声音":
             if "sounds" in path and (key == "name" or type(key) is int):
                 return self.values["音效文件"]

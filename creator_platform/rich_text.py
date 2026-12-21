@@ -1,10 +1,10 @@
-"使用原生 Tk 文本控件编辑简介，以 HTML 保存格式。"
+"使用 Qt 文本控件编辑简介，以 HTML 保存格式。"
 from dataclasses import dataclass, replace
 from html import escape
 from html.parser import HTMLParser
 import re
-import tkinter as tk
-from tkinter import font, ttk
+from bedrock_ui.qt_api import ui as widgets
+from bedrock_ui.qt_api import font, themed
 from urllib.parse import urlsplit
 import webbrowser
 
@@ -191,7 +191,7 @@ def render_runs(runs):
     )
 
 
-class RichDescription(tk.Frame):
+class RichDescription(widgets.Frame):
     def __init__(self, parent, source, add_image=None, *, read_only=False, gallery=()):
         super().__init__(parent, bg=SURFACE)
         self.read_only = read_only
@@ -201,9 +201,9 @@ class RichDescription(tk.Frame):
         self.styles = {}
         self.tags = {}
         if not read_only:
-            toolbar = tk.Frame(self, bg=SURFACE)
+            toolbar = widgets.Frame(self, bg=SURFACE)
             toolbar.pack(fill="x", pady=(0, 7))
-            size = ttk.Combobox(toolbar, values=("正文", "小标题", "标题"), width=7,
+            size = themed.Combobox(toolbar, values=("正文", "小标题", "标题"), width=7,
                                 state="readonly", style="Portal.TCombobox")
             size.current(0)
             size.pack(side="left", padx=(0, 6))
@@ -211,7 +211,7 @@ class RichDescription(tk.Frame):
             for title, key in (("加粗", "bold"), ("斜体", "italic"), ("下划线", "underline"),
                                ("删除线", "strike")):
                 button(toolbar, title, lambda name=key: self.toggle(name), quiet=True).pack(side="left")
-            align = ttk.Combobox(toolbar, values=("左对齐", "居中", "右对齐"), width=7,
+            align = themed.Combobox(toolbar, values=("左对齐", "居中", "右对齐"), width=7,
                                  state="readonly", style="Portal.TCombobox")
             align.current(0)
             align.pack(side="left", padx=6)
@@ -223,13 +223,13 @@ class RichDescription(tk.Frame):
                 if action is not None:
                     button(toolbar, title, action, quiet=True).pack(side="left")
 
-        body = tk.Frame(self, bg=SURFACE)
+        body = widgets.Frame(self, bg=SURFACE)
         body.pack(fill="both", expand=True)
-        self.text = tk.Text(body, height=13, bg=FIELD, fg=TEXT, wrap="word", insertbackground=TEXT,
+        self.text = widgets.Text(body, height=13, bg=FIELD, fg=TEXT, wrap="word", insertbackground=TEXT,
                             exportselection=False, undo=True, highlightthickness=1, highlightbackground=LINE,
                             padx=10, pady=8, font=("Microsoft YaHei UI", 11))
         self.text.pack(side="left", fill="both", expand=True)
-        scroll = ttk.Scrollbar(body, command=self.text.yview)
+        scroll = themed.Scrollbar(body, command=self.text.yview)
         scroll.pack(side="right", fill="y")
         self.text.configure(yscrollcommand=scroll.set)
         self.count = label(self, color=MUTED)
@@ -364,7 +364,7 @@ class RichDescription(tk.Frame):
             if value:
                 try:
                     self.winfo_rgb(value)
-                except tk.TclError:
+                except widgets.UiError:
                     continue
                 colors[key] = value
         if style.link or style.image:

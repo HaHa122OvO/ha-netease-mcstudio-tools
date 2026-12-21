@@ -1,4 +1,4 @@
-"""Render rectangular areas, slices, and multi-structure layouts."""
+"""渲染结构范围、切层和多结构布局，并保存 PNG。"""
 from array import array
 from collections import OrderedDict
 from hashlib import sha256
@@ -8,6 +8,7 @@ from math import isfinite
 import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from threading import Lock
 
 from structure_preview.nbt import Structure
 from structure_preview.operations import AXES, block_id, revision, vector
@@ -22,11 +23,14 @@ VIEWS = ("front", "back", "left", "right", "top", "bottom", "isometric", "orthog
          "perspective", "sheet", "section", "floor_plan")
 CACHE = OrderedDict()
 CACHE_BYTES = 24 * 1024 * 1024
+CACHE_LOCK = Lock()
+SCENE_CACHE = OrderedDict()
+SCENE_CACHE_BYTES = 48 * 1024 * 1024
 
 
 def image_bytes(image):
     with BytesIO() as output:
-        image.save(output, format="PNG")
+        image.save(output, format="PNG", compress_level=1)
         return output.getvalue()
 
 
@@ -96,6 +100,26 @@ def save_png(output, png, overwrite):
     return str(target)
 
 
+def asset_files(base):
+    """利用目录枚举返回的文件属性生成缓存签名，避免逐个路径查询磁盘。"""
+    pending = [base]
+    while pending:
+        try:
+            with os.scandir(pending.pop()) as entries:
+                ordered = sorted(entries, key=lambda entry: entry.name)
+        except OSError:
+            continue
+        for entry in ordered:
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    pending.append(entry.path)
+                elif not (entry.is_symlink() and entry.is_dir()):
+                    stat = entry.stat()
+                    yield entry.path, stat.st_mtime_ns, stat.st_size
+            except FileNotFoundError:
+                continue
+
+
 def stamp(folder, *, models):
     from mod_editor.documents import _pack_roots
     from structure_preview.scene import GAME_ROOT
@@ -106,15 +130,7 @@ def stamp(folder, *, models):
         for directory in ("textures","models","entity","render_controllers","materials","animations","blocks","netease_blocks"):
             if directory not in ("textures","blocks","netease_blocks") and not models:
                 continue
-            base = pack/directory
-            for parent, folders, files in os.walk(base, followlinks=False):
-                for name in sorted(files):
-                    p = Path(parent)/name
-                    try:
-                        stat = p.stat()
-                    except FileNotFoundError:
-                        continue
-                    result.append((str(p),stat.st_mtime_ns,stat.st_size))
+            result.extend(asset_files(pack/directory))
         p = pack/"blocks.json"
         if p.is_file():
             info = p.stat()
@@ -159,21 +175,43 @@ def render_file(project, args, document=None, edit=None):
         raise ValueError("hidden_blocks 应为方块标识数组")
     hidden = {block_id(item) for item in hidden}
     low, high = render_bounds(edit,args)
-    digest = revision(document) if document else None
-    cache_key = None
-    if digest and document.root is edit.root and not args.get("_session_preview"):
+    cache_key = scene_key = None
+    if document and document.root is edit.root and not args.get("_session_preview"):
         folder = Path(project.folder)
         assets = stamp(folder,models=options["render_custom_models"] or options["render_entities"])
-        cache_key = (str(folder),digest, assets,view,width,height,low,high,tuple(sorted(hidden)),
-                     tuple(sorted(options.items())),tuple(sorted(overrides.items())))
-    if cache_key is not None and cache_key in CACHE:
-        metadata,png = CACHE[cache_key]
-        CACHE.move_to_end(cache_key)
+        scene_key = (str(folder), revision(document), assets, low, high, tuple(sorted(hidden)),
+                     options["render_custom_models"], options["render_entities"],
+                     options["ambient_occlusion"], options.get("animation_time", 0),
+                     tuple(sorted(overrides.items())))
+        cache_key = (scene_key, view, width, height, tuple(sorted(options.items())))
+    with CACHE_LOCK:
+        cached = CACHE.get(cache_key)
+        if cached is not None:
+            CACHE.move_to_end(cache_key)
+        cached_scene = SCENE_CACHE.get(scene_key)
+        if cached_scene is not None:
+            SCENE_CACHE.move_to_end(scene_key)
+    if cached is not None:
+        metadata, png = cached
     else:
-        structure = visible_structure(edit,low,high,hidden)
-        scene = create_scene(structure,Path(project.folder),render_custom_models=options["render_custom_models"],
-                             entities=edit.entities if options["render_entities"] else (), animation_time=options.get("animation_time",0),
-                             texture_overrides=overrides, ambient_occlusion=options["ambient_occlusion"])
+        if cached_scene is not None:
+            scene, _ = cached_scene
+        else:
+            structure = visible_structure(edit,low,high,hidden)
+            scene = create_scene(structure,Path(project.folder),render_custom_models=options["render_custom_models"],
+                                 entities=edit.entities if options["render_entities"] else (), animation_time=options.get("animation_time",0),
+                                 texture_overrides=overrides, ambient_occlusion=options["ambient_occlusion"])
+            if scene_key is not None:
+                size = (sum(len(batch)*batch.itemsize for batch in scene.batches.values())
+                        + sum(image.width*image.height*4 for image in scene.materials.images.values())
+                        + len(scene.indices)*scene.indices.itemsize
+                        + sum(len(layer)*layer.itemsize for layer in (structure.primary, structure.secondary)))
+                if size <= SCENE_CACHE_BYTES:
+                    with CACHE_LOCK:
+                        SCENE_CACHE[scene_key] = scene, size
+                        SCENE_CACHE.move_to_end(scene_key)
+                        while len(SCENE_CACHE) > 2 or sum(item[1] for item in SCENE_CACHE.values()) > SCENE_CACHE_BYTES:
+                            SCENE_CACHE.popitem(last=False)
         image = render_image(scene,view,width,height,**{key:options[key] for key in
             ("yaw","pitch","show_grid","show_bounds","lighting","transparent_background") if key in options})
         png = image_bytes(image)
@@ -181,9 +219,11 @@ def render_file(project, args, document=None, edit=None):
                     "from":low,"to":high,"missing_textures":sorted(scene.materials.missing),
                     "warnings":scene.warnings}
         if cache_key is not None and len(png) <= CACHE_BYTES:
-            CACHE[cache_key] = metadata,png
-            while len(CACHE) > 12 or sum(len(item[1]) for item in CACHE.values()) > CACHE_BYTES:
-                CACHE.popitem(last=False)
+            with CACHE_LOCK:
+                CACHE[cache_key] = metadata,png
+                CACHE.move_to_end(cache_key)
+                while len(CACHE) > 12 or sum(len(item[1]) for item in CACHE.values()) > CACHE_BYTES:
+                    CACHE.popitem(last=False)
     result = {"path":args.get("path"), **metadata}
     if output is not None:
         result["output"] = save_png(output,png,overwrite)

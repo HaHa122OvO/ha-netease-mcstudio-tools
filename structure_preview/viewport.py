@@ -1,8 +1,15 @@
-"在 Tk 子窗口中显示带深度测试的 OpenGL 方块模型。"
+"在 Qt 子窗口中显示带深度测试的 OpenGL 方块模型。"
 import ctypes as c
+from contextlib import contextmanager
 from ctypes import wintypes as w
 from math import hypot, sqrt
-import tkinter as tk
+
+import pywintypes
+import win32api
+import win32con
+import win32gui
+from bedrock_ui.qt_api import ui as widgets
+from bedrock_ui.qt_core import Qt
 
 from PIL import Image
 
@@ -50,12 +57,14 @@ def graphics_api():
         ("glBindTexture", None, uint, uint), ("glGenTextures", None, integer, c.POINTER(uint)),
         ("glDeleteTextures", None, integer, c.POINTER(uint)),
         ("glTexParameteri", None, uint, uint, integer),
+        ("glTexEnvi", None, uint, uint, integer),
         ("glTexImage2D", None, uint, integer, integer, integer, integer, integer, uint, uint, pointer),
         ("glInterleavedArrays", None, uint, integer, pointer), ("glDrawArrays", None, uint, integer, integer),
         ("glDisableClientState", None, uint),
         ("glLineWidth", None, floating), ("glBegin", None, uint), ("glVertex3f", None, floating, floating, floating),
         ("glEnd", None), ("glReadPixels", None, integer, integer, integer, integer, uint, uint, pointer),
         ("glGetString", c.c_char_p, uint),
+        ("glGetError", uint), ("glGetIntegerv", None, uint, c.POINTER(integer)),
     ])
     return user, gdi, driver
 
@@ -103,23 +112,31 @@ class Surface:
                 or len(image.getchannel("A").getcolors(3) or ()) != 2
             ):
                 self.transparent.add(name)
-            texture = c.c_uint()
-            self.gl.glGenTextures(1, c.byref(texture))
-            self.gl.glBindTexture(0x0DE1, texture.value)
-            for parameter in (0x2800, 0x2801):
-                self.gl.glTexParameteri(0x0DE1, parameter, 0x2600)  # 最近邻过滤
-            for parameter in (0x2802, 0x2803):
-                self.gl.glTexParameteri(0x0DE1, parameter, 0x2900)
             dimensions = tuple(1 << (side-1).bit_length() for side in image.size)
             if dimensions != image.size:
                 image = image.resize(dimensions, Image.Resampling.NEAREST)
-            pixels = c.create_string_buffer(image.tobytes())
-            self.gl.glTexImage2D(0x0DE1, 0, 0x1908, *image.size, 0, 0x1908, 0x1401, pixels)
-            self.textures[name] = texture.value
+            self.upload_texture(name, image, wrap=0x2900)
         for (name, side), vertices in scene.batches.items():
             if name in self.transparent:
                 count = len(vertices) // 5
                 self.centers[(name, side)] = tuple(sum(vertices[i::5]) / count for i in (2, 3, 4))
+
+    def upload_texture(self, key, image, *, wrap):
+        texture = c.c_uint()
+        self.gl.glGenTextures(1, c.byref(texture))
+        self.gl.glBindTexture(0x0DE1, texture.value)
+        for parameter in (0x2800, 0x2801):
+            self.gl.glTexParameteri(0x0DE1, parameter, 0x2600)
+        for parameter in (0x2802, 0x2803):
+            self.gl.glTexParameteri(0x0DE1, parameter, wrap)
+        pixels = image.tobytes()
+        self.gl.glTexImage2D(0x0DE1, 0, 0x1908, *image.size, 0, 0x1908, 0x1401, pixels)
+        self.textures[key] = texture.value
+
+    def read_image(self, width, height):
+        pixels = c.create_string_buffer(width * height * 4)
+        self.gl.glReadPixels(0, 0, width, height, 0x1908, 0x1401, pixels)
+        return Image.frombytes("RGBA", (width, height), pixels.raw, "raw", "RGBA", 0, -1)
 
     def close(self):
         if self.context:
@@ -131,8 +148,27 @@ class Surface:
             self.dc = None
 
 
+@contextmanager
+def hidden_surface(width, height):
+    """在调用线程创建不可见的原生窗口和 OpenGL 缓冲区。"""
+    window = None
+    try:
+        window = win32gui.CreateWindowEx(0, "Static", "", win32con.WS_POPUP, 0, 0, width, height,
+                                        None, None, win32api.GetModuleHandle(None), None)
+        surface = Surface(window)
+        try:
+            yield surface
+        finally:
+            surface.close()
+    except (pywintypes.error, c.ArgumentError) as error:
+        raise ValueError(f"无法使用离屏 OpenGL · {error}") from error
+    finally:
+        if window is not None:
+            win32gui.DestroyWindow(window)
+
+
 class StructureRenderer:
-    "Drawing and pixel readback for both the editor and the export window."
+    """在编辑器和离屏缓冲区使用同一套结构绘制和相机。"""
 
     def __init__(self, scene=None, surface=None):
         self.scene, self.surface = scene, surface
@@ -143,9 +179,7 @@ class StructureRenderer:
 
     def capture(self, width, height, angles, zoom=1.0, pan=(0.0, 0.0)):
         self.paint(width, height, *angles, zoom, pan)
-        pixels = c.create_string_buffer(width * height * 4)
-        self.surface.gl.glReadPixels(0, 0, width, height, 0x1908, 0x1401, pixels)
-        return Image.frombytes("RGBA", (width, height), pixels.raw).transpose(Image.Transpose.FLIP_TOP_BOTTOM)
+        return self.surface.read_image(width, height)
 
     def scale(self, width, height, zoom=None):
         low, high = self.scene.bounds
@@ -255,12 +289,17 @@ class StructureRenderer:
             gl.glEnd()
         gl.glEnable(0x0B71)
 
-class StructureViewport(tk.Frame, StructureRenderer):
+class StructureViewport(widgets.Frame, StructureRenderer):
     "正交 3D 视口，支持绕模型转动、平移、缩放及方块拾取。"
 
     def __init__(self, owner, selected, failure):
-        super().__init__(owner, bg="#232829", width=550, height=450)
+        super().__init__(owner, width=550, height=450)
         StructureRenderer.__init__(self)
+        # 原生窗口的 OpenGL 缓冲由视口接管，避免焦点变化时被 Qt 背景覆盖。
+        self.setAttribute(Qt.WA_NativeWindow)
+        self.setAttribute(Qt.WA_PaintOnScreen)
+        self.setAttribute(Qt.WA_OpaquePaintEvent)
+        self.setFocusPolicy(Qt.StrongFocus)
         self.selected_callback, self.failure = selected, failure
         self.job = self.drag = self.selection = None
         self.broken = False
@@ -275,6 +314,16 @@ class StructureViewport(tk.Frame, StructureRenderer):
             self.bind(f"<B{mouse_button}-Motion>", self.motion)
             self.bind(f"<ButtonRelease-{mouse_button}>", self.finish_drag)
         self.bind("<MouseWheel>", self.wheel)
+
+    def paintEngine(self):
+        return None
+
+    def paintEvent(self, _event):
+        self.schedule()
+
+    def framebuffer_size(self):
+        ratio = self.devicePixelRatioF()
+        return max(1, round(self.width() * ratio)), max(1, round(self.height() * ratio))
 
     def set_scene(self, scene):
         self.scene, self.selection = scene, None
@@ -317,7 +366,7 @@ class StructureViewport(tk.Frame, StructureRenderer):
             if self.surface is None:
                 self.surface = Surface(self.winfo_id())
                 self.surface.upload(self.scene)
-            self.paint(self.winfo_width(), self.winfo_height(), self.yaw, self.pitch, self.zoom, self.pan, self.selection)
+            self.paint(*self.framebuffer_size(), self.yaw, self.pitch, self.zoom, self.pan, self.selection)
             self.surface.gdi.SwapBuffers(self.surface.dc)
         except (OSError, ValueError, c.ArgumentError) as error:
             self.broken = True
@@ -328,6 +377,7 @@ class StructureViewport(tk.Frame, StructureRenderer):
             return
         self.focus_set()
         self.drag = event.num, event.x, event.y, self.yaw, self.pitch, self.pan, False
+        return "break"
 
     def motion(self, event):
         if not self.drag:
@@ -344,11 +394,13 @@ class StructureViewport(tk.Frame, StructureRenderer):
             scale = self.scale(max(1, self.winfo_width()), max(1, self.winfo_height()))
             self.pan = pan[0] + dx * scale, pan[1] - dy * scale
         self.schedule()
+        return "break"
 
     def finish_drag(self, event):
         drag, self.drag = self.drag, None
         if drag and drag[0] == 1 and not drag[-1]:
             self.pick(event.x, event.y)
+        return "break"
 
     def wheel(self, event):
         if self.scene is not None:
@@ -370,19 +422,6 @@ class StructureViewport(tk.Frame, StructureRenderer):
         self.selection = hit[0] if hit else None
         self.selected_callback(hit)
         self.schedule()
-
-    def snapshot(self, angles=None):
-        if self.surface is None or self.scene is None:
-            raise ValueError("请等待模型显示后再导出")
-        width, height = max(1, self.winfo_width()), max(1, self.winfo_height())
-        if angles is None:
-            angles, zoom, pan = (self.yaw, self.pitch), self.zoom, self.pan
-        else:
-            zoom, pan = 1.0, (0, 0)
-        image = self.capture(width, height, angles, zoom, pan)
-        self.schedule()
-        return image
-
 
     def destroy_surface(self, event):
         if event.widget is self:

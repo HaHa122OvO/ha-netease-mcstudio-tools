@@ -248,6 +248,7 @@ class Scene:
     indices: array
     opaque: tuple
     warnings: tuple = ()
+    modeled: frozenset = frozenset()
 
 
 def create_scene(structure, project_folder, *, render_custom_models=False, entities=(), animation_time=0,
@@ -262,28 +263,49 @@ def create_scene(structure, project_folder, *, render_custom_models=False, entit
     geometry = [models.block(item) if models and render_custom_models and not item.name.startswith("minecraft:") else ()
                 for item in structure.palette]
     boxes = [shape(item) for item in structure.palette]
-    faces = [materials.block_faces(item) if boxes[i] else () for i, item in enumerate(structure.palette)]
-    opaque = [geometry == (CUBE,) and not any(word in block.name for word in (
+    cubes = [item == (CUBE,) for item in boxes]
+    face_layouts = {
+        layout: tuple(
+            tuple((*uv_of(point, side), *point)
+                  for box in layout for point in face_vertices(box, side))
+            for side in range(6)
+        )
+        for layout in set(boxes)
+    }
+    modeled = frozenset(index for index, model in enumerate(geometry) if model)
+    faces = []
+    for index, item in enumerate(structure.palette):
+        model = geometry[index]
+        if model:
+            by_side = {side: material for material, side, _vertices in model}
+            faces.append(tuple(by_side.get(side, model[0][0]) for side in range(6)))
+        else:
+            faces.append(materials.block_faces(item) if boxes[index] else ())
+    opaque = [cube and not any(word in block.name for word in (
         "glass", "leaves", "ice", "water", "slime", "honey"))
-        for block, geometry in zip(structure.palette, boxes)]
+        for block, cube in zip(structure.palette, cubes)]
     opaque = [flag and not model for flag,model in zip(opaque,geometry)]
     ids = array("i", structure.primary)
     count = 0
     minimum, maximum = list(structure.size), [0, 0, 0]
     batches = defaultdict(lambda: array("f"))
     for i, index in enumerate(ids):
-        if index < 0 or not boxes[index]:
+        if index < 0 or not (boxes[index] or index in modeled):
             alternate = structure.secondary[i] if structure.secondary else -1
-            ids[i] = alternate if alternate >= 0 and boxes[alternate] else -1
+            ids[i] = alternate if alternate >= 0 and (boxes[alternate] or alternate in modeled) else -1
     face_count = 0
+    sx, sy, sz = structure.size
+    stride = sy * sz
     for i, index in enumerate(ids):
         if index < 0:
             continue
-        position = structure.coordinate(i)
+        x, y, z = position = structure.coordinate(i)
         count += 1
         for axis, coord in enumerate(position):
-            minimum[axis] = min(minimum[axis], coord)
-            maximum[axis] = max(maximum[axis], coord + 1)
+            if coord < minimum[axis]:
+                minimum[axis] = coord
+            if coord + 1 > maximum[axis]:
+                maximum[axis] = coord + 1
         if geometry[index]:
             for material, side, vertices in geometry[index]:
                 for u,v,x,y,z in vertices:
@@ -296,24 +318,25 @@ def create_scene(structure, project_folder, *, render_custom_models=False, entit
             if face_count > MAX_FACES:
                 raise ValueError("结构可见面超过预览上限，请分段查看")
             continue
-        for side, normal in enumerate(NORMALS):
-            neighbor = structure.index(tuple(a + b for a, b in zip(position, normal)))
-            adjacent = ids[neighbor] if neighbor >= 0 else -1
-            if adjacent >= 0 and boxes[index] == (CUBE,) and (opaque[adjacent] or index == adjacent):
+        neighbors = (ids[i+stride] if x+1 < sx else -1, ids[i-stride] if x else -1,
+                     ids[i+sz] if y+1 < sy else -1, ids[i-sz] if y else -1,
+                     ids[i+1] if z+1 < sz else -1, ids[i-1] if z else -1)
+        layouts = face_layouts[boxes[index]]
+        for side, adjacent in enumerate(neighbors):
+            if adjacent >= 0 and cubes[index] and (opaque[adjacent] or index == adjacent):
                 continue
             occlusion = 0
             if ambient_occlusion:
+                normal = NORMALS[side]
                 for direction in NORMALS:
                     if dot(normal,direction):
                         continue
                     sample = structure.index(tuple(a+b+c for a,b,c in zip(position,normal,direction)))
                     occlusion += int(sample >= 0 and ids[sample] >= 0 and opaque[ids[sample]])
             group = batches[(faces[index][side], side+6*occlusion)]
-            for box in boxes[index]:
-                for vertex in face_vertices(box, side):
-                    u, v = uv_of(vertex, side)
-                    group.extend((u, v, *(coord + local for coord, local in zip(position, vertex))))
-                face_count += 1
+            for u, v, px, py, pz in layouts[side]:
+                group.extend((u, v, x+px, y+py, z+pz))
+            face_count += len(boxes[index])
             if face_count > MAX_FACES:
                 raise ValueError("结构可见面超过预览上限，请分段查看")
     if entities and models:
@@ -340,7 +363,7 @@ def create_scene(structure, project_folder, *, render_custom_models=False, entit
     if not face_count:
         minimum,maximum = (0,0,0), structure.size
     return Scene(structure, dict(batches), materials, faces, (tuple(minimum), tuple(maximum)), count, ids,
-                 tuple(opaque), tuple(sorted(models.warnings)) if models else ())
+                 tuple(opaque), tuple(sorted(models.warnings)) if models else (), modeled)
 
 
 
@@ -354,7 +377,7 @@ def section_faces(scene, axis, coordinate):
     batches = defaultdict(lambda: array("f"))
     for position in product(*ranges):
         current = scene.indices[structure.index(position)]
-        if current < 0 or shape(structure.palette[current]) != (CUBE,):
+        if current < 0 or current in scene.modeled or shape(structure.palette[current]) != (CUBE,):
             continue
         adjacent = tuple(value + (i == axis) for i, value in enumerate(position))
         neighbor = scene.indices[structure.index(adjacent)]

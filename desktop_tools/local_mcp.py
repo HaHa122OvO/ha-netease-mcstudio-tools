@@ -6,32 +6,35 @@ import json
 from pathlib import Path
 import secrets
 import threading
+from time import monotonic
 
 from creator_platform.mcp import PORTAL_SCHEMAS, PORTAL_TOOLS, call_portal_tool
 from game_testing.options import WORLD_OPTIONS_SCHEMA
-from game_testing.commands import EXTRA_GAME_TOOLS, GAME_TEST_ACTIONS
+from game_testing.commands import CAPTURE_OUTPUT, EXTRA_GAME_TOOLS, GAME_TEST_ACTIONS
 from performance.commands import PERFORMANCE_ACTIONS, PERFORMANCE_TOOLS
 from desktop_tools.python_test import execute_local_python
 from work_library.python_packages import complete_python_packages
+from work_library.project_commands import PROJECT_TOOLS, PROJECT_TOOL_NAMES
 from desktop_tools.project_file_backup import backup_project_file, list_project_file_backups, restore_project_file
 from desktop_tools.project_files import list_project_file_categories, list_project_files, project_text, write_project_text
-
 from desktop_tools.structure_tools import MCP_TOOLS as STRUCTURE_TOOL_NAMES, TOOLS as STRUCTURE_TOOLS, invoke as call_structure_tool
+from desktop_tools.json_ui_images import NAME as JSON_UI_RENDER, TOOL as JSON_UI_TOOL, render_json_ui
+from desktop_tools.model_tools import CATALOG as MODEL_TOOLS, TOOLS as MODEL_SCHEMAS, invoke as call_model_tool
 
 PORT = 8765
 VERSION = "2025-06-18"
+SESSION_IDLE_SECONDS = 15 * 60
 POSITION_SCHEMA = {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 3, "maxItems": 3,
                    "description": "仅结构文件适用。局部坐标 [x, y, z]，指定时只处理该方块的方块实体 NBT"}
+STRUCTURE_PATH = {"id": {"type": "string"}, "path": {"type": "string"}}
+
 PROJECT_FILE_TOOLS = (
-    {"name": "complete_python_packages", "description": "补全作品行为包中缺失的 __init__.py，已有文件保留，可用 preview 只列出缺失文件",
-     "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}, "preview": {"type": "boolean"}},
-                     "required": ["id"]}, "annotations": {"idempotentHint": True, "destructiveHint": False}},
     {"name": "backup_project_file", "description": "按原始字节备份作品内指定文件，支持结构、贴图、脚本和其他文件。返回备份 ID 和 ZIP 路径",
-     "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}, "path": {"type": "string"}, "revision": {"type": "string"}},
+     "inputSchema": {"type": "object", "properties": {**STRUCTURE_PATH, "revision": {"type": "string"}},
                      "required": ["id", "path"], "additionalProperties": False},
      "annotations": {"destructiveHint": False}},
     {"name": "list_project_file_backups", "description": "查询当前作品的文件备份，可按作品内相对路径筛选",
-     "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}, "path": {"type": "string"},
+     "inputSchema": {"type": "object", "properties": {**STRUCTURE_PATH,
                      "limit": {"type": "integer", "minimum": 1, "maximum": 500}},
                      "required": ["id"], "additionalProperties": False},
      "annotations": {"readOnlyHint": True}},
@@ -40,6 +43,9 @@ PROJECT_FILE_TOOLS = (
                      "revision": {"type": "string"}, "dry_run": {"type": "boolean", "default": False}},
                      "required": ["id", "backup_id"], "additionalProperties": False},
      "annotations": {"destructiveHint": True}},
+    {"name": "complete_python_packages", "description": "补全作品行为包中缺失的 __init__.py，已有文件保留，可用 preview 只列出缺失文件",
+     "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}, "preview": {"type": "boolean"}},
+                     "required": ["id"]}, "annotations": {"idempotentHint": True, "destructiveHint": False}},
     {"name": "list_project_file_categories", "description": "查看当前作品实际包含的可编辑游戏文件分类和数量",
      "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]},
      "annotations": {"readOnlyHint": True}},
@@ -61,7 +67,8 @@ PROJECT_FILE_NAMES = {tool["name"] for tool in PROJECT_FILE_TOOLS}
 TOOLS = (
     {"name": "execute_local_python", "description": "在菜单内置的 Python 中运行本机脚本，返回输出和退出状态。提供代码或本地绝对 .py 路径，无需启动游戏",
      "inputSchema": {"type": "object", "properties": {"code": {"type": "string", "maxLength": 32768},
-                     "path": {"type": "string"}, "timeout": {"type": "integer", "minimum": 1, "maximum": 120, "default": 20}},
+                     "path": {"type": "string"}, "timeout": {"type": "integer", "minimum": 1, "maximum": 120, "default": 20},
+                     "capture_output": CAPTURE_OUTPUT},
                      "oneOf": [{"required": ["code"]}, {"required": ["path"]}]}},
     {"name": "list_projects", "description": "按名称或 ID 搜索作品库",
      "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}}},
@@ -96,9 +103,10 @@ TOOLS = (
      "inputSchema": {"type": "object", "properties": {"session_id": {"type": "string"}}, "required": ["session_id"]}},
     {"name": "execute_game_python", "description": "在已开启调试的本地测试会话中运行 Python 2.7 代码",
      "inputSchema": {"type": "object", "properties": {"session_id": {"type": "string"},
-                     "side": {"enum": ["client", "server"]}, "code": {"type": "string", "maxLength": 32768}},
+                     "side": {"enum": ["client", "server"]}, "code": {"type": "string", "maxLength": 32768},
+                     "capture_output": CAPTURE_OUTPUT},
                      "required": ["session_id", "side", "code"]}},
-) + STRUCTURE_TOOLS + PROJECT_FILE_TOOLS + EXTRA_GAME_TOOLS + PERFORMANCE_TOOLS + PORTAL_TOOLS
+) + (JSON_UI_TOOL,) + MODEL_SCHEMAS + STRUCTURE_TOOLS + PROJECT_FILE_TOOLS + PROJECT_TOOLS + EXTRA_GAME_TOOLS + PERFORMANCE_TOOLS + PORTAL_TOOLS
 
 
 def project_info(project):
@@ -106,16 +114,51 @@ def project_info(project):
             "updated": project.updated.isoformat(), "path": str(project.folder)}
 
 
+class McpSessions:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.deadlines = {}
+
+    def create(self):
+        identifier = secrets.token_urlsafe(24)
+        with self.lock:
+            self.deadlines[identifier] = monotonic() + SESSION_IDLE_SECONDS
+        return identifier
+
+    def update(self, identifier, *, close=False):
+        with self.lock:
+            now = monotonic()
+            deadline = self.deadlines.pop(identifier, 0)
+            if deadline <= now:
+                return False
+            if not close:
+                self.deadlines[identifier] = now + SESSION_IDLE_SECONDS
+            return True
+
+    def count(self):
+        with self.lock:
+            now = monotonic()
+            for identifier in [key for key, deadline in self.deadlines.items() if deadline <= now]:
+                del self.deadlines[identifier]
+            return len(self.deadlines)
+
+    def clear(self):
+        with self.lock:
+            self.deadlines.clear()
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
-    def reply(self, status, payload=None):
+    def reply(self, status, payload=None, *, session_id=None):
         body = b"" if payload is None else json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         if payload is not None:
             self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
+        if session_id:
+            self.send_header("Mcp-Session-Id", session_id)
         self.end_headers()
         if body:
             self.wfile.write(body)
@@ -139,11 +182,30 @@ class Handler(BaseHTTPRequestHandler):
         return True
 
     def do_GET(self):
-        if self.authorized():
+        if self.authorized() and self.valid_session():
             self.reply(405)
 
-    def do_POST(self):
+    def do_DELETE(self):
         if not self.authorized():
+            return
+        identifier = self.headers.get("Mcp-Session-Id")
+        if not identifier:
+            self.reply(400)
+        elif self.server.sessions.update(identifier, close=True):
+            self.reply(204)
+        else:
+            self.reply(404)
+
+    def valid_session(self):
+        identifier = self.headers.get("Mcp-Session-Id")
+        # CLI clients that send a standalone call can keep using the stateless path.
+        if identifier is not None and not self.server.sessions.update(identifier):
+            self.reply(404)
+            return False
+        return True
+
+    def do_POST(self):
+        if not self.authorized() or not self.valid_session():
             return
         self.connection.settimeout(5)
         try:
@@ -164,10 +226,12 @@ class Handler(BaseHTTPRequestHandler):
             return
         params = message.get("params", {})
         response = {"jsonrpc": "2.0", "id": identifier}
+        session_id = None
         if not isinstance(params, dict):
             response["error"] = {"code": -32602, "message": "Invalid params"}
         elif method == "initialize":
             requested = params.get("protocolVersion")
+            session_id = self.headers.get("Mcp-Session-Id") or self.server.sessions.create()
             response["result"] = {"protocolVersion": requested if requested == "2025-03-26" else VERSION,
                                   "capabilities": {"tools": {}},
                                   "serverInfo": {"name": "ha-developer-menu", "version": "1.0"}}
@@ -190,13 +254,15 @@ class Handler(BaseHTTPRequestHandler):
                 response["result"] = {"isError": True, "content": [{"type": "text", "text": str(error)}]}
         else:
             response["error"] = {"code": -32601, "message": "Method not found"}
-        self.reply(200, response)
+        self.reply(200, response, session_id=session_id)
 
     def call_tool(self, name, args):
         if not isinstance(name, str):
             raise ValueError("工具名称应为字符串")
         if not isinstance(args, dict):
             raise ValueError("工具参数应为对象")
+        if name in MODEL_TOOLS:
+            return call_model_tool(name, args, absolute=True)
         if name in PORTAL_SCHEMAS:
             return call_portal_tool(name, args)
         if name == "execute_local_python":
@@ -204,7 +270,8 @@ class Handler(BaseHTTPRequestHandler):
             if path is not None and (not isinstance(path, str) or not Path(path).is_absolute()):
                 raise ValueError("MCP 文件路径必须是本机绝对路径")
             try:
-                return execute_local_python(args.get("code"), path, args.get("timeout", 20))
+                return execute_local_python(args.get("code"), path, args.get("timeout", 20),
+                                            capture_output=args.get("capture_output", False))
             except OSError as error:
                 raise ValueError(str(error)) from error
         if name == "launch_game_test":
@@ -231,6 +298,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self.server.game_test_action(name, args)
             except (OSError, TypeError) as error:
                 raise ValueError(str(error)) from error
+        if name in PROJECT_TOOL_NAMES:
+            try:
+                return self.server.project_action(name, args)
+            except (OSError, KeyError, TypeError, RuntimeError, SyntaxError) as error:
+                raise ValueError(str(error)) from error
         projects = self.server.projects()
         if name == "list_projects":
             query = args.get("query", "")
@@ -239,10 +311,15 @@ class Handler(BaseHTTPRequestHandler):
             query = query.casefold()
             return [project_info(p) for p in projects
                     if query in p.name.casefold() or query in p.folder.name.casefold()]
-        if name in ("get_project", "preview_export") or name in PROJECT_FILE_NAMES or name in STRUCTURE_TOOL_NAMES:
+        if name in ("get_project", "preview_export", JSON_UI_RENDER) or name in PROJECT_FILE_NAMES or name in STRUCTURE_TOOL_NAMES:
             matches = [p for p in projects if p.folder.name == args.get("id")]
             if len(matches) != 1:
                 raise ValueError("未找到唯一匹配的项目 ID")
+            if name == JSON_UI_RENDER:
+                try:
+                    return render_json_ui(matches[0], args)
+                except (OSError, RecursionError, OverflowError, TypeError) as error:
+                    raise ValueError(str(error)) from error
             if name in STRUCTURE_TOOL_NAMES:
                 try:
                     return call_structure_tool(matches[0], name, args)
@@ -250,8 +327,6 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError(str(error)) from error
             if name in PROJECT_FILE_NAMES:
                 try:
-                    if name == "complete_python_packages":
-                        return complete_python_packages(matches[0].folder, preview=args.get("preview", False))
                     if name == "backup_project_file":
                         return backup_project_file(matches[0], args.get("path"), args.get("revision"))
                     if name == "list_project_file_backups":
@@ -259,6 +334,10 @@ class Handler(BaseHTTPRequestHandler):
                     if name == "restore_project_file":
                         return restore_project_file(matches[0], args.get("backup_id"), args.get("revision"),
                                                     dry_run=args.get("dry_run", False))
+                    project = matches[0]
+                    path = args.get("path")
+                    if name == "complete_python_packages":
+                        return complete_python_packages(matches[0].folder, preview=args.get("preview", False))
                     if name == "list_project_file_categories":
                         return list_project_file_categories(matches[0])
                     if name == "list_project_files":
@@ -286,8 +365,9 @@ class Handler(BaseHTTPRequestHandler):
 
 class LocalMcp:
     def __init__(self, projects, preview_export, launch_test, list_tests, game_test_action, port=PORT, access_token=None,
-                 *, performance_action):
+                 *, performance_action, project_action):
         self.server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+        self.server.sessions = McpSessions()
         self.server.access_token = access_token or secrets.token_urlsafe(24)
         self.server.projects = projects
         self.server.preview_export = preview_export
@@ -295,9 +375,18 @@ class LocalMcp:
         self.server.list_tests = list_tests
         self.server.game_test_action = game_test_action
         self.server.performance_action = performance_action
+        self.server.project_action = project_action
         self.url = f"http://127.0.0.1:{self.server.server_port}/mcp"
         self.token = self.server.access_token
         threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True).start()
+
+    def connection_count(self):
+        return self.server.sessions.count()
+
+    def update_token(self, token):
+        if self.token != token:
+            self.server.access_token = self.token = token
+            self.server.sessions.clear()
 
     def close(self):
         self.server.shutdown()

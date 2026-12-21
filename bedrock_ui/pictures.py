@@ -1,9 +1,10 @@
 "通用图片控件，负责尺寸适配和后台解码。"
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-import tkinter as tk
+from bedrock_ui.qt_api import ui as widgets
 
-from PIL import Image, ImageTk
+from PIL import Image
+from bedrock_ui.qt_api import pil_pixmap
 
 from bedrock_ui.motion import Motion
 
@@ -31,7 +32,7 @@ def load_local_image(source, bounds):
         return None
 
 
-class ImageView(tk.Canvas):
+class ImageView(widgets.Canvas):
     "按原比例显示图片，可提供后台加载函数和空状态提示。"
 
     def __init__(self, parent, *, width, height, bg, color, load=None, fallback="", icon=None, fit_height=False):
@@ -96,7 +97,7 @@ class ImageView(tk.Canvas):
                     self.configure(height=fitted)
             resized = self.image.copy()
             resized.thumbnail((max(width, 1), max(height, 1)), Image.Resampling.BILINEAR)
-            self.photo = ImageTk.PhotoImage(resized, master=self)
+            self.photo = pil_pixmap(resized, master=self)
         if self.photo or self.icon:
             self.create_image(width // 2, height // 2, image=self.photo or self.icon, tags="preview")
         elif self.fallback:

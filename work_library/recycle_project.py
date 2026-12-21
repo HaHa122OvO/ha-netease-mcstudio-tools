@@ -18,7 +18,10 @@ def recycle_project(folder, workspace):
     application = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve()
     if application.is_relative_to(folder):
         raise ValueError("当前运行的工具位于此工程内，请从其他目录启动工具后再删除")
+    recycle_path(folder)
 
+
+def recycle_path(path):
     pythoncom.CoInitialize()
     try:
         operation = pythoncom.CoCreateInstance(
@@ -27,12 +30,12 @@ def recycle_project(folder, workspace):
         recycle_on_delete = 0x00080000
         operation.SetOperationFlags(recycle_on_delete | shellcon.FOF_ALLOWUNDO | shellcon.FOF_SILENT
                                     | shellcon.FOF_NOCONFIRMATION | shellcon.FOF_NOERRORUI)
-        item = shell.SHCreateItemFromParsingName(str(folder), None, shell.IID_IShellItem)
+        item = shell.SHCreateItemFromParsingName(str(path), None, shell.IID_IShellItem)
         operation.DeleteItem(item, None)
         operation.PerformOperations()
-        if operation.GetAnyOperationsAborted() or folder.exists():
-            raise OSError("Windows 未能将此工程移到回收站")
+        if operation.GetAnyOperationsAborted() or path.exists():
+            raise OSError(f"Windows 未能将 {path.name} 移到回收站")
     except pythoncom.com_error as error:
-        raise OSError(f"Windows 未能将此工程移到回收站：{error.strerror}") from error
+        raise OSError(f"Windows 未能将 {path.name} 移到回收站：{error.strerror}") from error
     finally:
         pythoncom.CoUninitialize()

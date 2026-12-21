@@ -1,6 +1,7 @@
 "作品库的模组配置编辑窗口。"
 from collections import Counter, defaultdict
 from copy import deepcopy
+from hashlib import sha256
 import json
 import os
 import re
@@ -9,23 +10,26 @@ from queue import Empty, Queue
 from threading import Thread
 from uuid import uuid4
 
-from PIL import Image, ImageTk
-import tkinter as tk
-from tkinter import font, ttk
+from PIL import Image
+from bedrock_ui.qt_api import pil_pixmap
+from bedrock_ui.qt_api import ui as widgets
+from bedrock_ui.qt_api import font, themed
 
 from bedrock_ui.collections import ScrollList
 from bedrock_ui.dialogs import CenteredDialog, ask_text, colorchooser, messagebox
 from bedrock_ui.navigation import SearchField
-from bedrock_ui.syntax_text import SyntaxText
+from bedrock_ui.skin import PixelMenu
+from bedrock_ui.syntax_text import SOURCE_EDIT_IDLE_MS, SyntaxText
 from bedrock_ui.theme import BG, CARD, EDGE, FIELD, FONT, INK, MUTED
 from bedrock_ui.widgets import button, checkbox, dropdown, text_input
 from .assets import ProjectAssets, walk_files
 from .catalog import Component, ComponentCatalog, NAMES, array_default, field_defaults, is_legacy
-from .field_metadata import (COMPONENT_HINTS, SOUND_CATEGORIES, accepts_decimal, can_append_array, book_fields,
-                             color_style, command_arg, enum_choices, field_name, numeric_range)
+from .field_metadata import (SOUND_CATEGORIES, accepts_decimal, can_append_array, book_fields,
+                             color_style, command_arg, enum_choices, field_hint, field_name, numeric_range)
 from .property_controls import bind_value_input, block_texture_input, choice_input, color_input, number_input, text_input_modes
-from .documents import (CATEGORIES, FIXED_NAMES, IDENTIFIER, NEW_OPTIONS, PYTHON, RESOURCE, Configuration, Document,
-                         creation_sides, new_configuration, parse_jsonc, scan_project)
+from .documents import (BODY_KEYS, CATEGORIES, CHINESE_LANGUAGE, CONFIG_LABELS, FIXED_NAMES, IDENTIFIER, MUSIC, NEW_OPTIONS, PYTHON,
+                         RESOURCE, Configuration, Document, config_display_name, creation_sides, new_configuration,
+                         parse_jsonc, scan_project)
 
 PAIRED_KINDS = ("实体", "物品", "方块")
 SOURCE_ORDER = {"行为": 0, "资源": 1, "书本封面": 0, "目录": 1, "章节": 2}
@@ -49,13 +53,13 @@ def text_value(value):
 
 
 def source_area(parent, height=6):
-    panel = tk.Frame(parent, bg=CARD)
+    panel = widgets.Frame(parent, bg=CARD)
     panel.rowconfigure(0, weight=1)
     panel.columnconfigure(0, weight=1)
     editor = SyntaxText(panel, language="json", height=height, wrap="none", undo=True, background=FIELD,
                         foreground=INK, insertbackground=INK, font=("Consolas", 11), padx=8, pady=6)
-    ybar = ttk.Scrollbar(panel, command=editor.yview)
-    xbar = ttk.Scrollbar(panel, orient="horizontal", command=editor.xview)
+    ybar = themed.Scrollbar(panel, command=editor.yview)
+    xbar = themed.Scrollbar(panel, orient="horizontal", command=editor.xview)
     editor.configure(yscrollcommand=ybar.set, xscrollcommand=xbar.set)
     editor.grid(row=0, column=0, sticky="nsew")
     ybar.grid(row=0, column=1, sticky="ns")
@@ -87,10 +91,10 @@ class ChoiceDialog(EditorDialog):
         super().__init__(owner, title)
         self.options, self.add = options, add
         self.geometry("740x490")
-        self.pattern = tk.StringVar(self)
+        self.pattern = widgets.StringVar(self)
         search = SearchField(self, "搜索", textvariable=self.pattern, search=True)
         search.pack(fill="x", padx=10, pady=8)
-        footer = ttk.Frame(self)
+        footer = themed.Frame(self)
         footer.pack(side="bottom", fill="x", padx=10, pady=8)
         button(footer, "关闭", self.dismiss).pack(side="right")
         self.accept = button(footer, "添加选中项", self.submit, style="Action.TButton")
@@ -129,7 +133,7 @@ class ChoiceDialog(EditorDialog):
             self.dismiss(lambda: self.add(selected))
 
 
-class ModEditor(tk.Frame):
+class ModEditor(widgets.Frame):
     "在主窗口内并排显示作品文件、源码和属性。"
 
     def __init__(self, parent, project, on_close, switch=None, structure=None):
@@ -149,14 +153,14 @@ class ModEditor(tk.Frame):
         self.visible, self.paths, self.reverse_paths = {}, {}, {}
         self.results = Queue()
         self.scan_job = self.source_job = self.initial_layout_job = None
-        self.status = tk.StringVar(self)
-        self.search = tk.StringVar(self)
+        self.status = widgets.StringVar(self)
+        self.search = widgets.StringVar(self)
         self.category = "全部"
         self.build()
         self.start_scan()
 
     def build(self):
-        toolbar = tk.Frame(self, bg=BG)
+        toolbar = widgets.Frame(self, bg=BG)
         toolbar.pack(fill="x", padx=12, pady=(10, 8))
         button(toolbar, "‹ 作品库", self.close_editor).pack(side="left", padx=(0, 12))
         if self.switch:
@@ -164,7 +168,7 @@ class ModEditor(tk.Frame):
             button(toolbar, "JSON UI", self.switch, style="Category.TButton").pack(side="left", padx=2)
         if self.structure:
             button(toolbar, "结构预览", self.structure, style="Category.TButton").pack(side="left", padx=(2, 8))
-        title = tk.Label(toolbar, text=self.project.name, anchor="w", width=1, bg=BG, fg=INK,
+        title = widgets.Label(toolbar, text=self.project.name, anchor="w", width=1, bg=BG, fg=INK,
                          font=(FONT, 14, "bold"))
         title.pack(side="left", fill="x", expand=True)
         self.save_button = button(toolbar, "保存", self.save, style="Action.TButton", width=8, state="disabled")
@@ -172,16 +176,18 @@ class ModEditor(tk.Frame):
         for label, operation in (("校验", self.validate), ("重做", self.redo), ("撤销", self.undo),
                                  ("重新载入", self.reload), ("打开目录", self.open_folder)):
             button(toolbar, label, operation, width=8).pack(side="right", padx=(0, 5))
+        self.tools_button = button(toolbar, "工具 ▾", self.open_model_tools, width=8)
+        self.tools_button.pack(side="right", padx=(0, 5))
 
-        footer = tk.Frame(self, bg=BG)
+        footer = widgets.Frame(self, bg=BG)
         footer.pack(side="bottom", fill="x", padx=12, pady=(5, 7))
-        ttk.Label(footer, textvariable=self.status, width=1, anchor="w").pack(fill="x")
+        themed.Label(footer, textvariable=self.status, width=1, anchor="w").pack(fill="x")
 
-        self.panes = tk.PanedWindow(self, orient="horizontal", bg=EDGE, sashwidth=7, bd=0, relief="flat")
+        self.panes = widgets.PanedWindow(self, orient="horizontal", bg=EDGE, sashwidth=7, bd=0, relief="flat")
         self.panes.pack(fill="both", expand=True, padx=12)
-        left = tk.Frame(self.panes, bg=CARD, padx=9, pady=9)
-        middle = tk.Frame(self.panes, bg=FIELD)
-        self.properties = tk.Frame(self.panes, bg=CARD, padx=9, pady=9)
+        left = widgets.Frame(self.panes, bg=CARD, padx=9, pady=9)
+        middle = widgets.Frame(self.panes, bg=FIELD)
+        self.properties = widgets.Frame(self.panes, bg=CARD, padx=9, pady=9)
         self.panes.add(left, minsize=231, width=285, stretch="always")
         self.panes.add(middle, minsize=245, width=435, stretch="always")
         self.panes.add(self.properties, minsize=325, width=376, stretch="always")
@@ -208,43 +214,43 @@ class ModEditor(tk.Frame):
             first = min(440, int(width * 0.24))
             second = width - max(325, int(width * 0.34)) - 7
             self.panes_arranged = True
-        # Tk 缩窗时会按比例压缩分栏，需要重新约束两条分隔线。
+        # 窗口缩小时会按比例压缩分栏，需要重新约束两条分隔线。
         first = max(231, min(first, width - 245 - 325 - 14))
         second = max(first + 245 + 7, min(second, width - 325 - 7))
         self.panes.sash_place(0, first, 0)
         self.panes.sash_place(1, second, 0)
 
     def build_files(self, left):
-        heading = tk.Frame(left, bg=CARD)
+        heading = widgets.Frame(left, bg=CARD)
         heading.pack(fill="x", pady=(0, 8))
-        tk.Label(heading, text="配置文件", bg=CARD, fg=INK, font=(FONT, 11, "bold")).pack(side="left")
+        widgets.Label(heading, text="配置文件", bg=CARD, fg=INK, font=(FONT, 11, "bold")).pack(side="left")
         self.new_button = button(heading, "新建…", self.new_file, state="disabled", style="Action.TButton", width=6)
         self.new_button.pack(side="right")
         search = SearchField(left, "搜索", search=True, textvariable=self.search, bg=CARD, width=1)
         search.pack(fill="x", pady=(0, 8))
         self.search.trace_add("write", lambda *_: self.refresh_files())
         button(left, "重新扫描", self.start_scan, width=8).pack(side="bottom", anchor="w", pady=(7, 0))
-        browser = tk.Frame(left, bg=CARD)
+        browser = widgets.Frame(left, bg=CARD)
         browser.pack(fill="both", expand=True)
-        categories = tk.Frame(browser, bg=CARD, width=106)
+        categories = widgets.Frame(browser, bg=CARD, width=106)
         categories.pack(side="left", fill="y", padx=(0, 5))
         categories.pack_propagate(False)
-        ttk.Label(categories, text="类型").pack(fill="x", pady=(0, 4))
-        scrollbar = ttk.Scrollbar(categories)
+        themed.Label(categories, text="类型").pack(fill="x", pady=(0, 4))
+        scrollbar = themed.Scrollbar(categories)
         scrollbar.pack(side="right", fill="y")
-        self.kind = ttk.Treeview(categories, show="tree", selectmode="browse", yscrollcommand=scrollbar.set)
+        self.kind = themed.Treeview(categories, show="tree", selectmode="browse", yscrollcommand=scrollbar.set)
         self.kind.column("#0", width=77, minwidth=35)
         scrollbar.configure(command=self.kind.yview)
         self.kind.pack(fill="both", expand=True)
         for kind in ("全部", *CATEGORIES):
-            self.kind.insert("", "end", iid=kind, text=kind)
+            self.kind.insert("", "end", iid=kind, text=CONFIG_LABELS.get(kind, kind))
         self.kind.selection_set("全部")
         self.kind.bind("<<TreeviewSelect>>", self.choose_category)
         listing = ScrollList(browser, (("标识或文件名", 135), ("来源", 81)), height=10)
         listing.pack(side="right", fill="both", expand=True)
         self.file_table = listing.table
-        self.file_font = font.Font(root=self, font=ttk.Style(self).lookup("Treeview", "font") or "TkDefaultFont")
-        horizontal = ttk.Scrollbar(listing, orient="horizontal", command=self.file_table.xview)
+        self.file_font = font.Font(root=self, font=(FONT, 10))
+        horizontal = themed.Scrollbar(listing, orient="horizontal", command=self.file_table.xview)
         horizontal.grid(row=1, column=0, sticky="ew")
 
         def scroll(first, last):
@@ -260,6 +266,7 @@ class ModEditor(tk.Frame):
         self.file_table.bind("<Configure>", self.fit_file_columns, add="+")
         self.file_table.tag_configure("error", foreground="#ff9a9a")
         self.file_table.bind("<<TreeviewSelect>>", self.open_selected)
+        self.file_table.bind("<Button-3>", self.file_context_menu)
 
     def fit_file_columns(self, event):
         columns = ("标识或文件名", "来源") if event.width >= 212 else ("标识或文件名",)
@@ -267,26 +274,26 @@ class ModEditor(tk.Frame):
             self.file_table.configure(displaycolumns=columns)
 
     def build_source(self, middle):
-        header = tk.Frame(middle, bg=CARD, padx=9, pady=8)
+        header = widgets.Frame(middle, bg=CARD, padx=9, pady=8)
         header.pack(fill="x")
-        self.source_heading = tk.Label(header, text="源码", bg=CARD, fg=INK, font=(FONT, 11, "bold"))
+        self.source_heading = widgets.Label(header, text="源码", bg=CARD, fg=INK, font=(FONT, 11, "bold"))
         self.source_heading.pack(side="left")
         self.source_choice = dropdown(header, state="disabled", width=14)
         self.source_choice.pack(side="right", padx=(4, 0))
         self.source_choice.bind("<<ComboboxSelected>>", self.open_source)
-        self.location = tk.Label(middle, text="从左侧选择配置文件", bg=BG, fg=MUTED, anchor="w",
+        self.location = widgets.Label(middle, text="从左侧选择配置文件", bg=BG, fg=MUTED, anchor="w",
                                  padx=9, pady=5, width=1, font=(FONT, 9))
         self.location.pack(fill="x")
         area, self.editor = source_area(middle, height=12)
         area.pack(fill="both", expand=True)
         self.editor.configure(width=1, state="disabled")
         self.editor.tag_configure("invalid", background="#713848")
-        self.editor.bind("<<Modified>>", self.source_modified, add="+")
+        self.editor.document().contentsChange.connect(self.source_modified)
         self.editor.bind("<Control-z>", self.undo)
         self.editor.bind("<Control-y>", self.redo)
 
     def build_properties(self):
-        tk.Label(self.properties, text="属性检查器", bg=CARD, fg=INK,
+        widgets.Label(self.properties, text="属性检查器", bg=CARD, fg=INK,
                  font=(FONT, 11, "bold")).pack(anchor="w", pady=(0, 8))
         finder = SearchField(self.properties, "查找", bg=CARD, search=True, on_search=self.find_field, width=1)
         finder.pack(fill="x", pady=(0, 7))
@@ -294,7 +301,20 @@ class ModEditor(tk.Frame):
         self.companions = dropdown(self.properties, state="disabled", width=1)
         self.companions.pack(fill="x", pady=(0, 6))
         self.companions.bind("<<ComboboxSelected>>", self.open_companion)
-        actions = tk.Frame(self.properties, bg=CARD)
+        self.name_target = None
+        self.name_record = None
+        self.syncing_name = False
+        self.name_value = widgets.StringVar(self)
+        self.name_panel = themed.Frame(self.properties)
+        self.name_panel.columnconfigure(1, weight=1)
+        themed.Label(self.name_panel, text="游戏内名称").grid(row=0, column=0, padx=(0, 6))
+        self.name_input = text_input(self.name_panel, textvariable=self.name_value, width=1)
+        self.name_input.grid(row=0, column=1, sticky="ew")
+        self.name_value.trace_add("write", self.name_changed)
+        self.name_path = themed.Label(self.name_panel, wraplength=260)
+        self.name_path.grid(row=1, column=0, columnspan=2, sticky="w", pady=(3, 0))
+        actions = widgets.Frame(self.properties, bg=CARD)
+        self.property_actions = actions
         actions.pack(fill="x", pady=(0, 8))
         self.property_buttons = []
         self.property_columns = 0
@@ -303,27 +323,28 @@ class ModEditor(tk.Frame):
             self.property_buttons.append(button(actions, label, operation, width=7, state="disabled"))
         actions.bind("<Configure>", self.fit_property_buttons)
 
-        lower = tk.Frame(self.properties, bg=CARD, pady=7)
+        lower = widgets.Frame(self.properties, bg=CARD, pady=7)
         lower.pack(side="bottom", fill="x")
-        self.field_help = tk.Label(lower, text="", bg=CARD, fg=MUTED, justify="left", anchor="w",
+        self.field_help = widgets.Label(lower, text="", bg=CARD, fg=MUTED, justify="left", anchor="w",
                                    width=1, font=(FONT, 9), wraplength=290)
         self.field_help.pack(fill="x", pady=(0, 4))
         lower.bind("<Configure>", lambda event: self.field_help.configure(wraplength=max(80, event.width - 4)))
-        self.value_row = tk.Frame(lower, bg=CARD)
+        self.value_row = widgets.Frame(lower, bg=CARD)
         self.value_row.pack(fill="x")
 
-        frame = tk.Frame(self.properties, bg=CARD)
+        frame = widgets.Frame(self.properties, bg=CARD)
         frame.pack(fill="both", expand=True)
-        self.tree = ttk.Treeview(frame, show=("tree", "headings"), columns=("value",), selectmode="browse")
+        self.tree = themed.Treeview(frame, show=("tree", "headings"), columns=("value",), selectmode="browse")
         self.tree.heading("#0", text="属性", anchor="w")
         self.tree.heading("value", text="值", anchor="w")
         self.tree.column("#0", width=186, minwidth=135)
         self.tree.column("value", width=105, minwidth=68)
-        bar = ttk.Scrollbar(frame, command=self.tree.yview)
+        bar = themed.Scrollbar(frame, command=self.tree.yview)
         bar.pack(side="right", fill="y")
         self.tree.pack(side="left", fill="both", expand=True)
         self.property_previews = {}
         self.inline_editor = None
+        self.inline_flush = self.field_flush = None
         self.preview_job = None
         def update_scroll(first, last):
             bar.set(first, last)
@@ -331,10 +352,9 @@ class ModEditor(tk.Frame):
         self.tree.configure(yscrollcommand=update_scroll)
         self.tree.bind("<Configure>", self.schedule_property_previews, add="+")
         self.tree.bind("<ButtonRelease-1>", self.schedule_property_previews, add="+")
-        self.tree.bind("<<TreeviewOpen>>", self.schedule_property_previews, add="+")
+        self.tree.bind("<<TreeviewOpen>>", self.open_property_branch)
         self.tree.bind("<<TreeviewClose>>", self.schedule_property_previews, add="+")
         self.tree.tag_configure("section", background=BG, foreground=INK, font=(FONT, 10, "bold"))
-        self.tree.bind("<<TreeviewOpen>>", lambda _: self.expand(self.tree.focus()))
         self.tree.bind("<<TreeviewSelect>>", self.show_field)
         self.tree.bind("<Double-1>", self.edit_cell)
         self.field_path = None
@@ -399,24 +419,32 @@ class ModEditor(tk.Frame):
         if not options:
             return
         dialog = EditorDialog(self, "新建配置")
-        form = ttk.Frame(dialog, padding=10)
+        form = themed.Frame(dialog, padding=10)
         form.pack(fill="both", expand=True)
-        ttk.Label(form, text="配置类型").pack(anchor="w")
-        kind = dropdown(form, values=options)
-        kind.set(self.category if self.category in options else options[0])
-        kind.pack(fill="x", pady=(3, 6))
-        ttk.Label(form, text="模组包").pack(anchor="w")
+        listing = ScrollList(form, (("配置类型", 410),), height=9)
+        listing.pack(fill="both", expand=True, pady=(0, 8))
+        kind = listing.table
+        for option in options:
+            kind.insert("", "end", iid=option, values=(CONFIG_LABELS.get(option, option),))
+        first = self.category if self.category in options else options[0]
+        kind.selection_set(first)
+        kind.focus(first)
+        kind.see(first)
+        themed.Label(form, text="模组包").pack(anchor="w")
         pack = dropdown(form)
         pack.pack(fill="x", pady=(3, 6))
-        ttk.Label(form, text="标识或文件名").pack(anchor="w")
+        themed.Label(form, text="标识或文件名").pack(anchor="w")
         name = text_input(form)
         name.pack(fill="x", pady=(3, 6))
-        hint = ttk.Label(form, wraplength=450)
+        hint = themed.Label(form, wraplength=450)
         hint.pack(fill="x")
         packs = []
 
         def choose_kind(_event=None):
-            selected = kind.get()
+            selection = kind.selection()
+            if not selection:
+                return
+            selected = selection[0]
             packs[:] = [(path, side) for path, side in self.packs if side in creation_sides(selected)]
             pack.configure(values=[f"{path.relative_to(project).as_posix()} · {'资源包' if side == RESOURCE else '行为包'}"
                                    for path, side in packs])
@@ -427,55 +455,81 @@ class ModEditor(tk.Frame):
             if fixed:
                 name.insert(0, fixed)
                 name.configure(state="readonly")
-            examples = {"维度": "例如 dm22", "生物群系": "例如 dm22/plains，继承对应原版群系",
-                        "界面": "保存后可在 JSON UI 中打开并按需注册"}
+            elif selected == "声音":
+                name.configure(state="disabled")
+            examples = {
+                "维度": "例如 overworld、nether 或 the_end",
+                "自定义维度": "例如 dm22",
+                "生物群系": "例如 dm22/plains，继承对应原版群系",
+                "界面": "保存后可在 JSON UI 中打开并按需注册",
+                "物品分组": "自定义分组至少需要两个物品，图标从组内物品选择。",
+                "结构池": "输入命名空间标识符，随后添加候选结构。",
+                "大型特征生成": "输入命名空间标识符，随后选择起始结构池。",
+                "声音": "继续后可选择资源包中的音频文件。",
+                MUSIC: "设置背景音乐播放场景。若已有配置，将打开现有文件。",
+            }
             hint.configure(text=examples.get(selected, ""))
 
-        kind.bind("<<ComboboxSelected>>", choose_kind)
+        kind.bind("<<TreeviewSelect>>", choose_kind)
         choose_kind()
 
         def create():
+            if not kind.selection() or pack.current() < 0:
+                hint.configure(text="请选择配置类型和模组包")
+                return
+            selected = kind.selection()[0]
+            destination, side = packs[pack.current()]
+            if selected == "声音":
+                dialog.dismiss(lambda: self.new_sound(destination))
+                return
+            if selected == MUSIC:
+                path = destination / "sounds" / "music_definitions.json"
+                if path.is_file():
+                    record = Configuration(path, destination, project, MUSIC, "资源包", path.stem)
+                    dialog.dismiss(lambda: self.open_record(record))
+                    return
             try:
-                destination, side = packs[pack.current()]
-                record, source = new_configuration(project, destination, kind.get(), name.get().strip(), side)
+                record, source = new_configuration(project, destination, selected, name.get().strip(), side)
             except (ValueError, OSError) as error:
                 hint.configure(text=str(error))
             else:
                 dialog.dismiss(lambda: self.open_record(record, initial=source))
 
-        actions = ttk.Frame(form)
+        actions = themed.Frame(form)
         actions.pack(fill="x", pady=(6, 0))
         button(actions, "开始编辑", create, style="Action.TButton").pack(side="right")
         button(actions, "取消", dialog.dismiss).pack(side="right", padx=(0, 6))
-        dialog.geometry("500x345")
+        dialog.geometry("510x580")
         dialog.bind("<Escape>", lambda _: dialog.dismiss())
         name.bind("<Return>", lambda _: create())
+        kind.bind("<Return>", lambda _: create())
         dialog.show()
-        name.focus_set()
+        kind.focus_set()
 
-    def new_sound(self):
+    def new_sound(self, preferred=None):
         packs = tuple(path for path, side in self.packs if side == "resource_packs")
         if not packs:
             self.status.set("作品中没有可写入音效定义的资源包")
             return
         project = Path(self.project.folder).resolve()
         dialog = EditorDialog(self, "新增音效")
-        form = ttk.Frame(dialog, padding=12)
+        form = themed.Frame(dialog, padding=12)
         form.pack(fill="both", expand=True)
 
         def place(label, control):
-            ttk.Label(form, text=label).pack(anchor="w")
+            themed.Label(form, text=label).pack(anchor="w")
             control.pack(fill="x", pady=(3, 8))
             return control
 
         pack = place("资源包", dropdown(form, values=[path.relative_to(project).as_posix() for path in packs]))
-        pack.current(packs.index(self.record.pack) if self.record and self.record.pack in packs else 0)
+        selected = preferred or (self.record.pack if self.record else None)
+        pack.current(packs.index(selected) if selected in packs else 0)
         name = place("音效 ID", text_input(form))
         categories = tuple(SOUND_CATEGORIES)
         category = place("分类", dropdown(form, values=[f"{SOUND_CATEGORIES[key]} · {key}" for key in categories]))
         category.current(categories.index("neutral"))
         audio = place("音频文件", dropdown(form))
-        hint = ttk.Label(form, wraplength=440)
+        hint = themed.Label(form, wraplength=440)
         hint.pack(fill="x")
         paths = {}
 
@@ -508,7 +562,7 @@ class ModEditor(tk.Frame):
 
         pack.bind("<<ComboboxSelected>>", choose_pack)
         choose_pack()
-        actions = ttk.Frame(form)
+        actions = themed.Frame(form)
         actions.pack(fill="x", pady=(6, 0))
         button(actions, "新增音效", add, style="Action.TButton").pack(side="right")
         button(actions, "取消", dialog.dismiss).pack(side="right", padx=(0, 6))
@@ -571,6 +625,27 @@ class ModEditor(tk.Frame):
         records = self.configurations.get(configuration_group(record), ())
         return records if any((item.path, item.entry) == (record.path, record.entry) for item in records) else (record, *records)
 
+    def configuration_name(self, records):
+        record = records[0]
+        if record.kind == "自定义命令" and record.path in self.parsed:
+            return config_display_name(self.parsed[record.path], record.kind)
+        if self.name_record is not None and self.group and record == self.group[0]:
+            return self.name_value.get().strip()
+        return self.assets.localized_name(records)
+
+    def refresh_current_name(self):
+        if not self.group:
+            return
+        record = self.group[0]
+        name = self.configuration_name(self.group)
+        label = f"{record.identifier} ({name})" if name and name != record.identifier else record.identifier
+        for row, item in self.visible.items():
+            if item.path == record.path and item.entry == record.entry:
+                self.file_table.set(row, "标识或文件名", label)
+                width = max(int(self.file_table.column("标识或文件名", "minwidth")), self.file_font.measure(label) + 12)
+                self.file_table.column("标识或文件名", minwidth=width)
+                break
+
     def refresh_files(self):
         sounds = self.category == "声音"
         required = creation_sides(self.category) if self.category != "全部" else None
@@ -588,7 +663,7 @@ class ModEditor(tk.Frame):
             records = self.records_for(record)
             if record != records[0]:
                 continue
-            name = self.assets.localized_name(records)
+            name = self.configuration_name(records)
             if query not in name.casefold() and not any(
                     query in f"{item.identifier} {item.relative} {item.pack.name}".casefold() for item in records):
                 continue
@@ -601,8 +676,8 @@ class ModEditor(tk.Frame):
             row = self.file_table.insert("", "end", values=(label, source),
                                          tags=("error",) if any(item.error for item in records) else ())
             self.visible[row] = record
-            if self.record is not None and any(
-                    (item.path, item.entry) == (self.record.path, self.record.entry) for item in records):
+            active = self.group[0] if self.name_record is not None and self.record == self.name_record else self.record
+            if active is not None and any((item.path, item.entry) == (active.path, active.entry) for item in records):
                 self.file_table.selection_set(row)
         self.file_table.column("标识或文件名", minwidth=name_width)
         self.file_table.xview_moveto(0)
@@ -616,13 +691,136 @@ class ModEditor(tk.Frame):
                     for item in self.records_for(record))
             ])
 
+    def file_context_menu(self, event):
+        row = self.file_table.identify_row(event.y)
+        selected = self.visible.get(row)
+        if selected is None:
+            return
+        if not self.open_record(selected):
+            return "break"
+        if self.name_record is not None and self.record == self.name_record:
+            self.activate_source(selected)
+            self.read_editor(())
+        self.file_table.focus(row)
+        self.file_table.selection_set(row)
+        record = self.record
+        if record is None:
+            return "break"
+        on_disk = record.path.is_file()
+        state = "normal" if on_disk and record.path.name.casefold() != "manifest.json" else "disabled"
+        menu = PixelMenu(self.winfo_toplevel())
+        if record.kind in BODY_KEYS and not record.entry:
+            menu.add_command(label="修改格式版本…", command=self.edit_format_version,
+                             state="normal" if self.document is not None else "disabled")
+        menu.add_command(label="复制当前配置…", command=self.copy_configuration, state=state)
+        menu.add_command(label="删除当前配置…", command=self.delete_configuration, state=state)
+        menu.add_separator()
+        menu.add_command(label="打开所在目录", command=self.open_folder)
+        menu.popup(event.x_root, event.y_root)
+        return "break"
+
+    def edit_format_version(self):
+        from desktop_tools.project_files import edit_config_fields
+
+        self.update_document()
+        document = self.document
+        previous = document.source
+        try:
+            data = document.parse()
+            if not isinstance(data, dict):
+                raise ValueError("请先修正配置的 JSON 根节点")
+            current = data.get("format_version", "")
+            version = ask_text("修改格式版本", f"{self.record.kind}配置格式版本", parent=self, initialvalue=current)
+            if not version:
+                return
+            edit_config_fields(document, [{"path": ["format_version"], "value": version.strip()}])
+        except (ValueError, TypeError, RecursionError) as error:
+            document.source = previous
+            self.status.set(str(error))
+            return
+        if previous != document.source:
+            document.undo.append(previous)
+            del document.undo[:-12]
+            document.redo.clear()
+            self.load_text(document.source)
+            self.read_editor()
+            self.status.set("格式版本已修改，保存后写入作品")
+
+    def copy_configuration(self):
+        from desktop_tools.project_files import copy_config
+
+        record = self.record
+        self.update_document()
+        if self.document is not None and self.document.modified:
+            self.status.set("请先保存当前配置，再复制该文件")
+            return
+        filename = None
+        if not record.entry:
+            filename = ask_text("复制配置", "新文件名（含扩展名）", parent=self,
+                                initialvalue=f"{record.path.stem}_copy{record.path.suffix}")
+            if not filename:
+                return
+        identifier = None
+        if record.kind in BODY_KEYS or record.kind == "界面":
+            prompt = "新界面命名空间" if record.kind == "界面" else "新的命名空间:标识符"
+            initial = f"{record.identifier}_copy" if IDENTIFIER.fullmatch(record.identifier) else ""
+            identifier = ask_text("复制配置", prompt, parent=self, initialvalue=initial)
+            if not identifier:
+                return
+        revision = sha256(self.document.original).hexdigest() if self.document and self.document.original is not None else None
+        try:
+            copy_config(self.project, record.path.relative_to(record.root).as_posix(), filename,
+                        identifier=identifier, revision=revision, entry=record.entry[0] if record.entry else None)
+        except (OSError, ValueError, SyntaxError) as error:
+            self.status.set(f"复制失败 · {error}")
+            return
+        self.start_scan()
+
+    def delete_configuration(self):
+        from desktop_tools.project_files import delete_config
+
+        record = self.record
+        if not self.can_discard():
+            return
+        label = f"删除 {record.relative} 中的 {record.entry[0]} 条目？" if record.entry else (
+            f"将 {record.pack.name}/{record.relative} 移到 Windows 回收站？")
+        if not messagebox.askyesno("删除配置", label, parent=self, default="no"):
+            return
+        revision = sha256(self.document.original).hexdigest() if self.document and self.document.original is not None else None
+        try:
+            delete_config(self.project, record.path.relative_to(record.root).as_posix(), revision=revision,
+                          entry=record.entry[0] if record.entry else None)
+        except (OSError, ValueError) as error:
+            self.status.set(f"删除失败 · {error}")
+            return
+        self.files = tuple(item for item in self.files if item.path != record.path or (record.entry and item.entry != record.entry))
+        self.index_configurations()
+        sibling = next((item for item in self.group if item in self.files), None)
+        self.record = self.document = self.data = None
+        self.group = self.source_records = ()
+        self.documents.clear()
+        self.sections.clear()
+        self.load_errors.clear()
+        self.clear_tree()
+        self.editor.configure(state="normal")
+        self.load_text("")
+        self.editor.configure(state="disabled")
+        self.location.configure(text="从左侧选择配置文件")
+        self.update_source_choices()
+        self.load_game_name()
+        if sibling is not None:
+            self.open_record(sibling)
+        self.refresh_files()
+        self.start_scan()
+
     def open_source(self, event=None):
         index = self.source_choice.current()
         if index < 0:
             return
         record = self.source_records[index]
-        if record in self.group:
+        if record in self.group or record == self.name_record:
             self.activate_source(record)
+            self.read_editor(())
         elif not self.open_record(record):
             self.update_source_choices()
 
@@ -642,6 +840,7 @@ class ModEditor(tk.Frame):
             self.status.set(errors[record.path])
             return False
         self.group, self.documents, self.load_errors = records, documents, errors
+        self.name_target = self.name_record = None
         self.build_sections()
         self.source_positions.clear()
         self.parse_errors.clear()
@@ -655,8 +854,68 @@ class ModEditor(tk.Frame):
         self.record = self.document = None
         self.status.set("新建文件，保存后写入作品" if initial is not None else "")
         self.activate_source(record)
+        self.load_game_name()
         self.read_editor(())
         return True
+
+    def load_game_name(self):
+        self.name_record = None
+        self.name_panel.pack_forget()
+        self.name_target = self.assets.language_target(self.group) if self.group else None
+        if self.name_target is None:
+            self.set_bound_name("")
+            return
+        pack, key = self.name_target
+        path = pack / "texts" / "zh_CN.lang"
+        record = next((item for item in self.files if item.path == path),
+                      Configuration(path, pack, self.group[0].root, CHINESE_LANGUAGE, "资源包", path.name))
+        try:
+            self.documents[path] = Document(record)
+        except (OSError, ValueError) as error:
+            self.name_target = None
+            self.set_bound_name("")
+            self.status.set(f"无法读取游戏内名称 · {error}")
+            return
+        self.name_record = record
+        self.source_records += (record,)
+        self.name_path.configure(text=f"texts/zh_CN.lang · {key}")
+        self.name_panel.pack(fill="x", before=self.property_actions, pady=(0, 8))
+
+    def set_bound_name(self, value):
+        if value == self.name_value.get():
+            return
+        self.syncing_name = True
+        try:
+            self.name_value.set(value)
+        finally:
+            self.syncing_name = False
+
+    def name_changed(self, *_):
+        if self.syncing_name or self.name_record is None:
+            return
+        self.update_document()
+        document = self.documents[self.name_record.path]
+        key = self.name_target[1]
+        value = self.name_value.get()
+        previous = document.source
+        current = self.parsed.get(self.name_record.path, {}).get(key, "")
+        try:
+            current = document.parse().get(key, "")
+            if current == value:
+                return
+            changed = document.replace((key,), value)
+        except ValueError as error:
+            self.set_bound_name(current)
+            self.status.set(f"无法修改游戏内名称 · {error}")
+            return
+        document.undo.append(previous)
+        del document.undo[:-12]
+        document.redo.clear()
+        if document is self.document:
+            self.load_text(changed, keep_view=True)
+        else:
+            document.source = changed
+        self.read_editor()
 
     def build_sections(self):
         self.sections = {}
@@ -675,22 +934,22 @@ class ModEditor(tk.Frame):
             return
         folders = tuple(item for item in self.group if item.role == "目录")
         dialog = EditorDialog(self, "新建书本内容")
-        body = ttk.Frame(dialog, padding=12)
+        body = themed.Frame(dialog, padding=12)
         body.pack(fill="both", expand=True)
-        ttk.Label(body, text="类型").pack(anchor="w")
+        themed.Label(body, text="类型").pack(anchor="w")
         kind = dropdown(body, values=("目录", "章节"))
         kind.current(1 if folders else 0)
         kind.pack(fill="x", pady=(4, 8))
-        ttk.Label(body, text="所属目录").pack(anchor="w")
+        themed.Label(body, text="所属目录").pack(anchor="w")
         parents = ("书本根目录", *(f"{item.identifier} · {item.path.stem}" for item in folders))
         parent = dropdown(body, values=parents)
         preferred = next((i for i, item in enumerate(folders, 1) if item == self.record), 0)
         parent.current(preferred or (1 if folders else 0))
         parent.pack(fill="x", pady=(4, 8))
-        ttk.Label(body, text="标题").pack(anchor="w")
+        themed.Label(body, text="标题").pack(anchor="w")
         title = text_input(body)
         title.pack(fill="x", pady=(4, 8))
-        error = ttk.Label(body)
+        error = themed.Label(body)
         error.pack(fill="x")
 
         def add():
@@ -730,7 +989,7 @@ class ModEditor(tk.Frame):
 
             dialog.dismiss(show_new)
 
-        actions = ttk.Frame(body)
+        actions = themed.Frame(body)
         actions.pack(fill="x", pady=(6, 0))
         button(actions, "开始编辑", add, style="Action.TButton").pack(side="right")
         button(actions, "取消", dialog.dismiss).pack(side="right", padx=(0, 6))
@@ -757,13 +1016,19 @@ class ModEditor(tk.Frame):
                 self.editor.index("insert"), self.editor.xview()[0], self.editor.yview()[0])
         if self.record is not None and (self.record.path in self.load_errors or self.record.path in self.parse_errors):
             self.status.set("")
+        if self.name_record is not None:
+            if record == self.name_record:
+                self.sections = {}
+            elif self.record == self.name_record:
+                self.build_sections()
         self.record = record
         self.document = self.documents.get(record.path)
         python = record.kind == PYTHON
-        self.source_heading.configure(text="Python 源码" if python else "JSON 源码")
+        language = record.kind == CHINESE_LANGUAGE
+        self.source_heading.configure(text="Python 源码" if python else "语言文件源码" if language else "JSON 源码")
         target = f"  ·  {record.entry[0]}" if record.entry else ""
         self.location.configure(text=f"{record.relative}{target}  ·  {record.pack.name}")
-        self.editor.language = "python27" if python else "json"
+        self.editor.language = "python27" if python else "lang" if language else "json"
         self.editor.configure(state="normal")
         self.load_text(self.document.source if self.document is not None else "")
         self.editor.edit_reset()
@@ -781,7 +1046,7 @@ class ModEditor(tk.Frame):
         labels = {item.path: name for name, item in self.sections.items()}
         values = []
         for item in self.source_records:
-            prefix = labels.get(item.path, item.role)
+            prefix = CHINESE_LANGUAGE if item == self.name_record else labels.get(item.path, item.role)
             document = self.documents.get(item.path)
             dirty = " *" if document is not None and document.modified else ""
             name = prefix if len(self.group) > 1 else f"{prefix} · {item.relative}"
@@ -793,6 +1058,36 @@ class ModEditor(tk.Frame):
         current = next((index for index, item in enumerate(self.source_records) if item == self.record), None)
         if current is not None:
             self.source_choice.current(current)
+
+    def resource_packs(self):
+        return tuple(pack for pack, side in self.packs if side == "resource_packs")
+
+    def open_model_tools(self):
+        entity = next((item for item in self.group if item.kind == "实体" and item.role == "资源"), None)
+        packs = self.resource_packs()
+        menu = PixelMenu(self.tools_button)
+        menu.add_command("预览实体模型…", lambda: self.preview_entity_model(entity),
+                         state="normal" if entity else "disabled")
+        menu.add_command("网易方块转换…", lambda: self.open_block_conversion(packs),
+                         state="normal" if packs else "disabled")
+        menu.popup(self.tools_button.winfo_rootx(), self.tools_button.winfo_rooty() + self.tools_button.winfo_height())
+
+    def preview_entity_model(self, record):
+        from .model_dialogs import EntityModelPreview
+
+        self.read_editor()
+        data = self.parsed.get(record.path) or {}
+        body = data.get("minecraft:client_entity") or {}
+        description = body.get("description") or {}
+        if not description:
+            self.status.set("找不到可预览的实体客户端配置")
+            return
+        EntityModelPreview(self, record, deepcopy(description), self.resource_packs())
+
+    def open_block_conversion(self, packs):
+        from .model_dialogs import NeteaseBlockConversion
+
+        NeteaseBlockConversion(self, packs)
 
     def open_companion(self, _event):
         index = self.companions.current() - 1
@@ -808,7 +1103,8 @@ class ModEditor(tk.Frame):
 
     def reload(self):
         if self.record:
-            self.open_record(self.record, force=True)
+            record = self.group[0] if self.record == self.name_record else self.record
+            self.open_record(record, force=True)
 
     def load_text(self, source, *, keep_view=False):
         if keep_view:
@@ -834,10 +1130,12 @@ class ModEditor(tk.Frame):
             self.document.redo.clear()
             self.document.source = text.replace("\n", "\r\n") if "\r\n" in original else text
 
-    def source_modified(self, _event=None):
+    def source_modified(self, _position, removed, added):
+        if not (removed or added):
+            return
         if self.source_job is not None:
             self.after_cancel(self.source_job)
-        self.source_job = self.after(220, self.sync_source)
+        self.source_job = self.after(SOURCE_EDIT_IDLE_MS, self.sync_source)
 
     def sync_source(self):
         self.source_job = None
@@ -870,7 +1168,7 @@ class ModEditor(tk.Frame):
             self.inspected_sources[path] = document.source
             redraw = True
             try:
-                self.parsed[path], _ = parse_jsonc(document.source)
+                self.parsed[path] = document.parse()
             except (ValueError, RecursionError) as error:
                 self.parsed.pop(path, None)
                 self.parse_errors[path] = error
@@ -878,6 +1176,9 @@ class ModEditor(tk.Frame):
                 if path in self.parse_errors and self.record.path == path:
                     self.status.set("")
                 self.parse_errors.pop(path, None)
+        if self.name_record is not None:
+            language = self.parsed.get(self.name_record.path, {})
+            self.set_bound_name(language.get(self.name_target[1], ""))
         if redraw:
             chosen = self.selected_path() if selection is None else selection
             if self.sections:
@@ -896,12 +1197,26 @@ class ModEditor(tk.Frame):
                 control.configure(state="normal" if has_data else "disabled")
             book = self.record.kind == "书本"
             sound = self.record.kind == "声音"
-            title = "新增目录／章节" if book else ("新增音效…" if sound else "添加组件")
-            handler = self.new_book_part if book else (self.new_sound if sound else self.add_component)
+            language = self.record.kind == CHINESE_LANGUAGE
+            if language:
+                self.property_buttons[2].configure(state="disabled")
+            if book:
+                title, handler = "新增目录／章节", self.new_book_part
+            elif sound:
+                title, handler = "新增音效…", self.new_sound
+            elif language:
+                title, handler = "新增译文", self.add_property
+            elif self.record.kind == MUSIC:
+                title, handler = "新增场景", self.add_property
+            else:
+                title, handler = "添加组件", self.add_component
             self.property_buttons[0].configure(text=title, command=handler)
             self.show_source_error()
+            self.refresh_current_name()
         self.update_source_choices()
-        return bool(self.parsed)
+        if self.name_record is None or self.record == self.name_record:
+            return bool(self.parsed)
+        return any(path != self.name_record.path for path in self.parsed)
 
     def has_data(self, record):
         return record.path in self.parsed and (not record.entry or self.data_for(record) is not None)
@@ -930,6 +1245,11 @@ class ModEditor(tk.Frame):
     def schedule_property_previews(self, _event=None):
         if self.preview_job is None:
             self.preview_job = self.after_idle(self.position_property_previews)
+
+    def open_property_branch(self, event):
+        """加载实际展开的节点，再更新行上的编辑控件。"""
+        self.expand(event.row)
+        self.schedule_property_previews()
 
     def position_property_previews(self):
         self.preview_job = None
@@ -1031,6 +1351,7 @@ class ModEditor(tk.Frame):
             self.commit_property(path, not value, path)
 
     def close_inline_editor(self):
+        self.inline_flush = None
         if self.inline_editor is not None:
             _, control = self.inline_editor
             self.inline_editor = None
@@ -1101,7 +1422,7 @@ class ModEditor(tk.Frame):
             control.bind("<<ComboboxSelected>>", apply, add="+")
             control.event_generate("<Down>")
         else:
-            bind_value_input(control, lambda: self.change_property_value(path, control, read, "inline"))
+            self.inline_flush = bind_value_input(control, lambda: self.change_property_value(path, control, read, "inline"))
             control.selection_range(0, "end")
         return "break"
 
@@ -1120,7 +1441,7 @@ class ModEditor(tk.Frame):
                 thumb.thumbnail((20, 20), Image.Resampling.NEAREST)
                 if len(self.texture_thumbnails) >= 256:
                     self.texture_thumbnails.pop(next(iter(self.texture_thumbnails)))
-                self.texture_thumbnails[key] = ImageTk.PhotoImage(thumb, master=self.tree)
+                self.texture_thumbnails[key] = pil_pixmap(thumb, master=self.tree)
             except (OSError, ValueError, Image.DecompressionBombError):
                 return None
         return self.texture_thumbnails[key]
@@ -1147,21 +1468,21 @@ class ModEditor(tk.Frame):
         if color:
             red, green, blue = (int(color[i:i + 2], 16) for i in (1, 3, 5))
             ink = "#151515" if red * 0.299 + green * 0.587 + blue * 0.114 >= 145 else "#ffffff"
-            control = tk.Button(self.tree, text=color, bg=color, fg=ink, activebackground=color,
+            control = widgets.Button(self.tree, text=color, bg=color, fg=ink, activebackground=color,
                                                activeforeground=ink, relief="flat", cursor="hand2", padx=1, pady=0,
                                 command=lambda: self.pick_tree_color(path))
             self.property_previews[row] = control, 80, False
         elif thumbnail is not None:
             display = texture.name
             self.tree.set(row, "value", display)
-            control = tk.Button(self.tree, image=thumbnail, text=display, compound="left", anchor="w",
+            control = widgets.Button(self.tree, image=thumbnail, text=display, compound="left", anchor="w",
                                 bg=FIELD, fg=INK, activebackground=BG, activeforeground=INK,
                                 relief="flat", cursor="hand2", padx=3, pady=0,
                                 command=lambda: self.select_texture_row(row))
             control.image = thumbnail
             self.property_previews[row] = control, control.winfo_reqwidth() + 4, False
         elif type(value) is bool and path:
-            selected = tk.BooleanVar(self.tree, value=value)
+            selected = widgets.BooleanVar(self.tree, value=value)
             control = checkbox(self.tree, "", selected, style="Property.TCheckbutton",
                                command=lambda: self.toggle_tree_boolean(path))
             control.variable = selected
@@ -1184,12 +1505,13 @@ class ModEditor(tk.Frame):
         children = self.tree.get_children(row)
         if len(children) != 1 or children[0] in self.paths:
             return
-        self.tree.delete(children[0])
+        placeholder = children[0]
         path = self.paths[row]
         value = self.get_value(path)
         children = value.items() if isinstance(value, dict) else enumerate(value)
         for key, child in children:
             self.insert_node(row, path + (key,), child)
+        self.tree.delete(placeholder)
 
     def reveal(self, path):
         for depth in range(len(path)):
@@ -1232,13 +1554,14 @@ class ModEditor(tk.Frame):
         display = field_name(kind, real_path)
         if display is None:
             display = f"[{key}]" if isinstance(key, int) else NAMES.get(key, key)
-        return Component(display, None, COMPONENT_HINTS.get((kind, key), ""))
+        return Component(display, None, field_hint(kind, real_path))
 
     def show_field(self, event=None):
         path = self.selected_path() if self.paths else None
         if event is not None and self.field_path == path:
             return
         self.field_path = path
+        self.field_flush = None
         for widget in self.value_row.winfo_children():
             widget.destroy()
         self.field_help.configure(text="")
@@ -1273,13 +1596,13 @@ class ModEditor(tk.Frame):
             control.insert("1.0", text_value(value))
             read = lambda: parse_jsonc(control.get("1.0", "end-1c"))[0]
         elif isinstance(value, (dict, list)):
-            ttk.Label(parent, text=f"{TITLES[type(value)]} · {len(value)} 项").pack(anchor="w")
+            themed.Label(parent, text=f"{TITLES[type(value)]} · {len(value)} 项").pack(anchor="w")
             return
         elif choices:
             control, read = choice_input(parent, value, choices)
         elif isinstance(value, bool):
-            checked = tk.BooleanVar(parent, value=value)
-            control = ttk.Checkbutton(parent, text="启用", variable=checked)
+            checked = widgets.BooleanVar(parent, value=value)
+            control = themed.Checkbutton(parent, text="启用", variable=checked)
             read = checked.get
         elif type(value) in (int, float):
             control, read = number_input(parent, value, numeric_range(record.kind, real_path),
@@ -1292,7 +1615,7 @@ class ModEditor(tk.Frame):
             control.insert(0, text_value(value))
             read = lambda: parse_jsonc(control.get())[0]
         control.pack(fill="x", expand=True)
-        bind_value_input(control, lambda: self.change_property_value(path, control, read, "field"))
+        self.field_flush = bind_value_input(control, lambda: self.change_property_value(path, control, read, "field"))
 
     def find_field(self):
         self.read_editor()
@@ -1302,8 +1625,12 @@ class ModEditor(tk.Frame):
         matches, pending = [], [((), self.data)]
         while pending:
             path, value = pending.pop()
-            if path and query in f"{path[-1]} {self.describe(path).name}".casefold():
-                matches.append(path)
+            if path:
+                search = f"{path[-1]} {self.describe(path).name}"
+                if self.record.kind == CHINESE_LANGUAGE and isinstance(value, str):
+                    search += " " + value
+                if query in search.casefold():
+                    matches.append(path)
             if isinstance(value, (dict, list)):
                 entries = value.items() if isinstance(value, dict) else enumerate(value)
                 pending.extend((path + (key,), child) for key, child in entries)
@@ -1319,17 +1646,18 @@ class ModEditor(tk.Frame):
         self.status.set(f"搜索结果 {index + 1} / {len(matches)}")
 
     def change_property_value(self, path, control, read, keep_input):
-        self.read_editor()
+        self.read_editor(keep_input=keep_input)
         if not control.winfo_exists() or self.selected_path() != path:
-            return
+            return True
         value = self.get_value(path)
         try:
             changed = read()
         except (KeyError, ValueError, RecursionError) as error:
             self.status.set(f"属性输入尚未生效 · {error}")
-            return
+            return False
         if changed != value or type(changed) is not type(value):
-            self.commit_property(path, changed, path, keep_input=keep_input)
+            return self.commit_property(path, changed, path, keep_input=keep_input)
+        return True
 
     def add_property(self):
         self.read_editor()
@@ -1378,7 +1706,8 @@ class ModEditor(tk.Frame):
             self.custom_property(path)
 
     def custom_property(self, path):
-        key = ask_text("添加属性", "JSON 字段名", parent=self)
+        language = self.record.kind == CHINESE_LANGUAGE
+        key = ask_text("新增译文" if language else "添加属性", "语言键" if language else "JSON 字段名", parent=self)
         if key is None or not key.strip():
             return
         key = key.strip()
@@ -1391,11 +1720,16 @@ class ModEditor(tk.Frame):
             target[key] = value
             self.commit_property(path, target, path + (key,))
 
-        self.ask_value("属性值", add)
+        if language:
+            value = ask_text("新增译文", "中文译文", parent=self)
+            if value is not None:
+                add(value)
+        else:
+            self.ask_value("属性值", add)
 
     def ask_value(self, title, selected):
         dialog = EditorDialog(self, title)
-        body = ttk.Frame(dialog, padding=10)
+        body = themed.Frame(dialog, padding=10)
         body.pack(fill="both", expand=True)
         types = dropdown(body, values=tuple(DEFAULTS))
         types.current(0)
@@ -1403,7 +1737,7 @@ class ModEditor(tk.Frame):
         panel, editor = source_area(body, height=5)
         panel.pack(fill="both", expand=True, pady=6)
         editor.insert("1.0", "null")
-        hint = ttk.Label(body)
+        hint = themed.Label(body)
         hint.pack(fill="x")
 
         def update_type(event=None):
@@ -1510,16 +1844,17 @@ class ModEditor(tk.Frame):
         try:
             previous = self.document.source
             changed = self.document.replace((*record.entry, *real_path), value)
-            parse_jsonc(changed)
+            self.document.parse(changed)
         except (KeyError, IndexError, ValueError, RecursionError) as error:
             self.status.set(str(error))
-            return
+            return False
         self.document.undo.append(previous)
         del self.document.undo[:-12]
         self.document.redo.clear()
         self.load_text(changed, keep_view=keep_input is not None)
         self.read_editor(selection, keep_input=keep_input)
         self.status.set("属性已修改，保存后写入作品")
+        return True
 
     def undo(self, _event=None):
         self.update_document()
@@ -1558,8 +1893,7 @@ class ModEditor(tk.Frame):
             return False
         if not self.validate_documents(self.documents.values()):
             return False
-        self.status.set("Python 文件编码检查通过" if self.record.kind == PYTHON
-                        else f"{len(self.documents)} 份 JSON 文件通过基本结构校验")
+        self.status.set(f"{len(self.documents)} 份文件通过校验")
         return True
 
     def save_visible(self, event):
@@ -1569,6 +1903,9 @@ class ModEditor(tk.Frame):
     def save(self, _event=None):
         if not self.group:
             return "break"
+        for flush in (self.field_flush, self.inline_flush):
+            if flush is not None and not flush():
+                return "break"
         self.read_editor()
         documents = [document for document in self.documents.values() if document.modified]
         if not documents:
@@ -1587,6 +1924,13 @@ class ModEditor(tk.Frame):
             saved.append(document.record)
         else:
             self.status.set(f"已保存 {len(saved)} 份文件")
+        edited_language = [record for record in saved if record.kind == CHINESE_LANGUAGE
+                           and record.path.name.casefold() == "zh_cn.lang"]
+        for record in edited_language:
+            self.assets.collect_language(record.pack)
+        for record in saved:
+            if record.kind == "自定义命令":
+                self.assets.command_names[record.path] = config_display_name(self.parsed.get(record.path), record.kind)
         paths = {record.path for record in self.files}
         added = [record for record in saved if record.path not in paths]
         if added:
@@ -1596,13 +1940,15 @@ class ModEditor(tk.Frame):
             self.kind.selection_set(self.category)
             self.search.set("")
             self.refresh_files()
+        if edited_language and not added:
+            self.refresh_files()
         self.update_source_choices()
         return "break"
 
     def can_discard(self):
         self.update_document()
-        return not any(document.modified for document in self.documents.values()) or messagebox.askyesno(
-            "未保存的配置", "放弃当前配置尚未保存的修改？", parent=self)
+        dirty = any(document.modified for document in self.documents.values())
+        return not dirty or messagebox.askyesno("未保存的配置", "放弃当前配置尚未保存的修改？", parent=self)
 
     def close_editor(self):
         if not self.can_discard():

@@ -1,6 +1,6 @@
-Pillow>=11,<14
-pystray>=0.19.5,<1
 fissix>=24.4.24
-pywin32>=307
-pyinstaller>=6.11,<7
+Pillow>=10.4
+numpy>=1.26
+PySide6-Essentials>=6.8,<7
+pywin32>=306
 

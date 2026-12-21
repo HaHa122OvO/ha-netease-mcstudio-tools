@@ -9,6 +9,8 @@ from game_testing.ui_reload import reload_game_ui
 FILE_LIMIT = 128 * 1024
 SESSION = {"type": "string"}
 SIDE = {"enum": ["client", "server"]}
+CAPTURE_OUTPUT = {"type": "boolean", "default": False,
+                  "description": "执行结果包含本次标准输出和错误输出的 output 文本、output_lines 数组及截断标记"}
 EVENT_NAME = {"type": "string", "minLength": 1, "maxLength": 128}
 EVENT_FIELDS = {
     "namespace": {**EVENT_NAME, "default": "Minecraft"},
@@ -36,7 +38,7 @@ EXTRA_GAME_TOOLS = (
     game_tool(UI_RELOAD, "同步本地测试副本的 UI JSON，重载后恢复模组界面，并报告恢复结果", {}),
     *(game_tool(action, f"同步资源包后在本地测试客户端{label}", {}) for action, label in RENDER_RELOADS.items()),
     game_tool("execute_game_python_file", "在本地测试游戏里执行菜单所在机器上的 Python 2.7 文件，支持源码编码声明，最大 128 KiB",
-              {"side": SIDE, "path": {"type": "string"}}, ("side", "path")),
+              {"side": SIDE, "path": {"type": "string"}, "capture_output": CAPTURE_OUTPUT}, ("side", "path")),
     game_tool("listen_event", "在指定测试端注册事件监听，记录事件参数，可选 callback_code 以 args 为入参并记录输出",
               {"side": SIDE, **EVENT_FIELDS, "callback_code": {"type": "string", "maxLength": 8192}},
               ("side", "event_name")),
@@ -129,9 +131,16 @@ def run_game_test_action(session, name, args, *, closing=False):
             action, options = name, event_options(name, args)
         else:
             raise ValueError("未知的调试命令")
+    capture_output = False
+    if action in ("execute", "execute_file"):
+        capture_output = args.get("capture_output", False)
+        if type(capture_output) is not bool:
+            raise ValueError("capture_output 应为布尔值")
+        if capture_output:
+            options["capture_output"] = True
     request_id = session.debug.send(side, action, code, **options)
     reply = {"status": "submitted", "request_id": request_id}
-    if action in (*EVENT_ACTIONS, "execute_file", "reload", *RENDER_RELOADS):
+    if capture_output or action in (*EVENT_ACTIONS, "execute_file", "reload", *RENDER_RELOADS):
         reply = session.debug.get_reply(request_id, wait=2.5)
     return {"id": session.world.name, "side": "both" if action == "reload" else side,
             "debug_log": str(session.path.with_suffix(".debug.log")), **reply}

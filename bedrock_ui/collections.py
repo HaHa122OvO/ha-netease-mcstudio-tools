@@ -1,22 +1,22 @@
 "基岩风格的滚动面板、列表和网格。"
-import tkinter as tk
-from tkinter import ttk
+from bedrock_ui.qt_api import ui as widgets
+from bedrock_ui.qt_api import themed
 
 from bedrock_ui.skin import skin_for
 from bedrock_ui.theme import ACCENT, BG, CARD, FIELD, RIM
 
 
-class ScrollPanel(tk.Frame):
+class ScrollPanel(widgets.Frame):
     "可按鼠标滚轮滚动的面板，内容放在 body 容器中。"
 
     def __init__(self, parent, bg=BG):
         super().__init__(parent, bg=bg)
-        self.canvas = tk.Canvas(self, bg=bg, highlightthickness=0, takefocus=False, yscrollincrement=16)
-        scrollbar = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
+        self.canvas = widgets.Canvas(self, bg=bg, highlightthickness=0, takefocus=False, yscrollincrement=16)
+        scrollbar = themed.Scrollbar(self, orient="vertical", command=self.canvas.yview)
         scrollbar.pack(side="right", fill="y")
         self.canvas.pack(side="left", fill="both", expand=True)
         self.canvas.configure(yscrollcommand=scrollbar.set)
-        self.body = tk.Frame(self.canvas, bg=bg)
+        self.body = widgets.Frame(self.canvas, bg=bg)
         tag = self.canvas.create_window(0, 0, window=self.body, anchor="nw")
         self.canvas.bind("<Configure>", lambda event: self.canvas.itemconfigure(tag, width=event.width))
         self.body.bind("<Configure>", lambda _: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
@@ -35,13 +35,14 @@ class ScrollPanel(tk.Frame):
             self.bind_wheel(child)
 
 
-class ScrollList(tk.Frame):
+class ScrollList(widgets.Frame):
     "带滚动条的单选列表，可用 table 设置列、插入条目以及绑定选择事件。"
 
-    def __init__(self, parent, columns, *, height=12, bg=CARD, border=RIM, alternate=None, style="Treeview"):
+    def __init__(self, parent, columns, *, height=12, bg=CARD, border=RIM, alternate=None,
+                 style="Treeview", show="headings"):
         super().__init__(parent, bg=bg, highlightbackground=border, highlightthickness=1)
         columns = tuple(columns)
-        self.table = ttk.Treeview(self, columns=[title for title, _ in columns], show="headings",
+        self.table = themed.Treeview(self, columns=[title for title, _ in columns], show=show,
                                   selectmode="browse", height=height, style=style)
         for index, (title, width) in enumerate(columns):
             self.table.heading(title, text=title, anchor="w")
@@ -51,13 +52,13 @@ class ScrollList(tk.Frame):
         self.columnconfigure(0, weight=1)
         self.rowconfigure(0, weight=1)
         self.table.grid(row=0, column=0, sticky="nsew")
-        scrollbar = ttk.Scrollbar(self, orient="vertical", command=self.table.yview)
+        scrollbar = themed.Scrollbar(self, orient="vertical", command=self.table.yview)
         scrollbar.grid(row=0, column=1, sticky="ns", padx=(6, 0))
         self.table.configure(yscrollcommand=scrollbar.set)
 
 
 
-class CheckList(ttk.Treeview):
+class CheckList(themed.Treeview):
     "使用原版复选框图片的列表，整行可点击并支持键盘勾选。"
 
     def __init__(self, parent, title, is_checked, on_toggle, **options):
@@ -78,7 +79,7 @@ class CheckList(ttk.Treeview):
         self.heading("#0", text="启用")
         self.heading("name", text=title, anchor="w")
         self.column("#0", width=62, minwidth=62, stretch=False, anchor="center")
-        self.column("name", width=238, minwidth=95, anchor="w")
+        self.column("name", width=238, minwidth=95, stretch=True, anchor="w")
         for tag, color in (("checked", "#344730"), ("hover", "#505455"), ("checked_hover", ACCENT),
                            ("pressed", FIELD), ("focus", "#484e49")):
             self.tag_configure(tag, background=color)
@@ -179,7 +180,7 @@ class CheckList(ttk.Treeview):
         self.paint(self.focused)
 
 
-class TileGrid(tk.Frame):
+class TileGrid(widgets.Frame):
     "等宽网格，将子控件按从左到右的顺序排列。"
 
     def __init__(self, parent, *, columns, gap=3, **options):

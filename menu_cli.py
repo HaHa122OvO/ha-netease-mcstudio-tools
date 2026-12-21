@@ -1,7 +1,6 @@
 "哈哈开发菜单命令行入口"
 import argparse
 import json
-import os
 from pathlib import Path
 import sys
 
@@ -10,7 +9,9 @@ from game_testing.cli import add_game_commands, add_launch_source, run_game_comm
 from game_testing.launcher import PYCHARM_PORT, find_project, launch_project_test
 from work_library.library import export_project, locate_download, resolve_download, scan_projects
 from desktop_tools.python_test import execute_local_python
+from desktop_tools.model_tools import add_cli as add_model_cli, run_cli as run_model_cli
 from work_library.python_packages import complete_python_packages
+from work_library.project_commands import run_project_command
 from desktop_tools.structure_tools import CLI_TOOLS as STRUCTURE_CLI, VIEWS, add_cli as add_structure_cli, cli_invoke
 from desktop_tools.project_file_backup import backup_project_file, list_project_file_backups, restore_project_file
 from desktop_tools.project_files import list_project_file_categories, list_project_files, project_text, write_project_text
@@ -22,8 +23,32 @@ def main(argv=None):
     parser.add_argument("--account", help="指定作品账号，可用 accounts 查询")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("accounts", help="列出发现的本地作品账号")
+    commands.add_parser("uuid", help="生成一个 UUID v4")
     listing = commands.add_parser("list", help="列出本地作品")
     listing.add_argument("--query", default="")
+    create = commands.add_parser("create", help="创建空白地图或附加包")
+    create.add_argument("kind", choices=("map", "addon"))
+    create.add_argument("name")
+    create.add_argument("--namespace", default="")
+    create.add_argument("--game-type", type=int, choices=(0, 1, 2), default=1)
+    create.add_argument("--world-type", type=int, choices=(1, 2), default=1)
+    create.add_argument("--seed", default="")
+    create.add_argument("--spawn", type=int, nargs=3, metavar=("X", "Y", "Z"))
+    create.add_argument("--block-counts", type=int, nargs=2, default=(20, 20), metavar=("X", "Z"))
+    importing = commands.add_parser("import", help="导入本机目录、ZIP 或基岩版作品压缩包")
+    importing.add_argument("kind", choices=("map", "addon"))
+    importing.add_argument("source", type=Path)
+    importing.add_argument("--name")
+    copying = commands.add_parser("copy", help="复制本地作品")
+    copying.add_argument("project")
+    copying.add_argument("--randomize-uuids", action="store_true")
+    deletion = commands.add_parser("delete", help="将本地作品移到回收站")
+    deletion.add_argument("project")
+    rename = commands.add_parser("rename", help="修改本地作品名称")
+    rename.add_argument("project")
+    rename.add_argument("name")
+    uuid = commands.add_parser("randomize-uuids", help="重新生成作品的包 UUID 并更新依赖和启用列表")
+    uuid.add_argument("project")
     exporting = commands.add_parser("export", help="按 ID 导出本地作品")
     exporting.add_argument("project")
     exporting.add_argument("output", type=Path)
@@ -50,6 +75,7 @@ def main(argv=None):
     inputs.add_argument("-c", "--code", help="执行一段 Python 代码")
     python.add_argument("--timeout", type=int, default=20, help="超时时间（秒），默认 20，最大 120")
     python.add_argument("--json", action="store_true", help="以 JSON 输出执行结果")
+    python.add_argument("--capture-output", action="store_true", help="以 JSON 返回本次输出文本和按行数组")
     files = commands.add_parser("files", help="查看和编辑作品的游戏文件")
     file_actions = files.add_subparsers(dest="file_action", required=True)
     list_files = file_actions.add_parser("list", help="列出可编辑文件")
@@ -67,6 +93,7 @@ def main(argv=None):
     write_file.add_argument("path")
     write_file.add_argument("source", type=Path, help="UTF-8 文本文件")
     write_file.add_argument("--revision")
+    write_file.add_argument("--find", help="只替换唯一匹配的文本")
     write_file.add_argument("--position", type=int, nargs=3, metavar=("X", "Y", "Z"))
     structure_read = file_actions.add_parser("structure-read", help="读取 .mcstructure 的 JSON 内容")
     structure_write = file_actions.add_parser("structure-write", help="用 JSON 或批量操作写回 .mcstructure")
@@ -96,6 +123,34 @@ def main(argv=None):
     structure_render.add_argument("--pitch", type=float)
     structure_render.add_argument("--overwrite", action="store_true", default=None)
     add_structure_cli(file_actions)
+    options = file_actions.add_parser("creation-options", help="列出作品可新建的配置类型和模组包")
+    options.add_argument("project")
+    new_file = file_actions.add_parser("create", help="按菜单模板新增配置")
+    new_file.add_argument("project")
+    new_file.add_argument("kind", help="例如实体、物品、方块、书本、界面、ModAPI 配置")
+    new_file.add_argument("name")
+    new_file.add_argument("--pack", help="模组包的作品内相对路径")
+    new_file.add_argument("--source", type=Path, help="从 UTF-8 文件读取初始内容")
+    new_file.add_argument("--audio", help="新增声音时指定包内音频路径")
+    new_file.add_argument("--category", default="neutral", help="新增声音的音效分类")
+    update = file_actions.add_parser("update", help="按配置类型修改 JSON 字段")
+    update.add_argument("project")
+    update.add_argument("kind", help="配置类型，例如物品、方块、实体")
+    update.add_argument("path")
+    updates = update.add_mutually_exclusive_group(required=True)
+    updates.add_argument("--changes", type=Path, help="包含字段修改数组的 JSON 文件")
+    updates.add_argument("--format-version", help="设置配置格式版本，例如 1.20.50")
+    delete = file_actions.add_parser("delete", help="将配置文件移到回收站或移除方块条目")
+    copy = file_actions.add_parser("copy", help="复制同一个包中的配置")
+    for action in (update, delete, copy):
+        if action != update:
+            action.add_argument("project")
+            action.add_argument("path")
+            action.add_argument("--kind")
+        action.add_argument("--revision")
+        action.add_argument("--entry", help="资源包 blocks.json 中的方块标识")
+    copy.add_argument("--filename", help="新文件名（保留后缀）")
+    copy.add_argument("--identifier", help="新的配置标识或界面命名空间")
     backup_file = file_actions.add_parser("backup", help="按原始字节备份作品内的文件")
     backup_file.add_argument("project")
     backup_file.add_argument("path")
@@ -110,11 +165,18 @@ def main(argv=None):
     restore_file.add_argument("--revision")
     restore_file.add_argument("--dry-run", action="store_true", help="校验备份并预览还原")
     add_game_commands(commands)
+    add_model_cli(commands)
     args = parser.parse_args(argv)
     try:
+        if args.command == "model":
+            print(json.dumps(run_model_cli(args), ensure_ascii=False, indent=2))
+            return
+        if args.command == "uuid":
+            print(run_project_command(None, (), "generate_uuid", {})["uuid"])
+            return
         if args.command == "python":
-            result = execute_local_python(args.code, args.script, args.timeout)
-            if args.json:
+            result = execute_local_python(args.code, args.script, args.timeout, capture_output=args.capture_output)
+            if args.json or args.capture_output:
                 print(json.dumps(result, ensure_ascii=False, indent=2))
             else:
                 sys.stdout.write(result["output"])
@@ -142,6 +204,13 @@ def main(argv=None):
         if args.account:
             location = location.select(args.account)
         projects = scan_projects(location.cpp)
+        if args.command in ("create", "import"):
+            options = vars(args).copy()
+            if args.command == "import":
+                options["source"] = str(args.source.absolute())
+            result = run_project_command(location.cpp, projects, args.command + "_project", options)
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return
         if args.command == "list":
             query = args.query.casefold()
             for project in projects:
@@ -156,13 +225,20 @@ def main(argv=None):
             print(json.dumps(game_session_info(launched), ensure_ascii=False))
             return
         project = find_project(projects, args.project)
+        project_commands = {"copy": "copy_project", "delete": "delete_project", "rename": "rename_project",
+                            "randomize-uuids": "randomize_project_uuids"}
+        if args.command in project_commands:
+            options = vars(args) | {"id": project.folder.name}
+            result = run_project_command(location.cpp, projects, project_commands[args.command], options)
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return
         if args.command == "complete-python-packages":
             result = complete_python_packages(project.folder, preview=args.preview)
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return int(bool(result["errors"]))
         if args.command == "files":
             if args.file_action in STRUCTURE_CLI:
-                result = cli_invoke(project,args)
+                result = cli_invoke(project, args)
             elif args.file_action == "list":
                 result = list_project_files(project, args.kind)
             elif args.file_action == "backup":
@@ -178,9 +254,20 @@ def main(argv=None):
                 if not args.json:
                     sys.stdout.write(result["text"])
                     return
-            else:
+            elif args.file_action == "write":
                 result = write_project_text(project, args.path, args.source.read_text(encoding="utf-8-sig"),
-                                            args.revision, position=args.position)
+                                            args.revision, args.find, args.position)
+            else:
+                options = vars(args) | {"id": project.folder.name}
+                if args.file_action == "create" and args.source is not None:
+                    options["text"] = args.source.read_text(encoding="utf-8-sig")
+                if args.file_action == "update":
+                    options["changes"] = (json.loads(args.changes.read_text(encoding="utf-8-sig")) if args.changes
+                                          else [{"path": ["format_version"], "value": args.format_version}])
+                command = {"create": "create_project_config", "creation-options": "list_project_creation_options",
+                           "update": "update_project_config", "delete": "delete_project_config",
+                           "copy": "copy_project_config"}[args.file_action]
+                result = run_project_command(location.cpp, projects, command, options)
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return
         if args.command == "export":

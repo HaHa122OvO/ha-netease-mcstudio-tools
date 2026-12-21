@@ -3,7 +3,8 @@ from array import array
 from dataclasses import dataclass, field
 import gzip
 import json
-from io import BytesIO
+from io import BytesIO, StringIO
+from itertools import islice
 from math import prod
 from struct import unpack_from
 import sys
@@ -28,31 +29,50 @@ class NbtList:
     values: object
 
 
-def format_snbt(value, depth=0):
+def format_snbt(value, depth=0, *, wrap_arrays=False):
     "显示方块实体的嵌套数据和数值类型。"
+    with StringIO() as stream:
+        write_snbt(stream.write, value, depth, wrap_arrays)
+        return stream.getvalue()
+
+
+def write_snbt(write, value, depth, wrap_arrays):
     if isinstance(value, NbtList):
-        return format_snbt(value.values, depth)
+        value = value.values
+    prefix = ""
     if isinstance(value, NbtTag):
         if value.code in ARRAY_PREFIX:
-            body = format_snbt(value.value, depth)
-            return f"[{ARRAY_PREFIX[value.code]}; {body[1:-1]}]"
-        return f"{value.value}{NUMBER_SUFFIX[FORMATS[value.code]]}"
-    if isinstance(value, dict):
-        if not value:
-            return "{}"
-        prefix = "  " * (depth + 1)
-        rows = [f"{prefix}{json.dumps(key, ensure_ascii=False)}: {format_snbt(part, depth + 1)}"
-                for key, part in value.items()]
-        return "{\n" + ",\n".join(rows) + "\n" + "  " * depth + "}"
+            prefix = ARRAY_PREFIX[value.code] + "; "
+            value = value.value
+        else:
+            write(f"{value.value}{NUMBER_SUFFIX[FORMATS[value.code]]}")
+            return
     if isinstance(value, array):
+        write("[" + prefix)
         suffix = NUMBER_SUFFIX[value.typecode]
-        return "[" + ", ".join(f"{part}{suffix}" for part in value) + "]"
-    if isinstance(value, list):
-        if not value:
-            return "[]"
-        prefix = "  " * (depth + 1)
-        return "[\n" + ",\n".join(prefix + format_snbt(part, depth + 1) for part in value) + "\n" + "  " * depth + "]"
-    return json.dumps(value, ensure_ascii=False)
+        parts = iter(value)
+        separator = ""
+        while row := list(islice(parts, 96)):
+            write(separator + ", ".join(f"{part}{suffix}" for part in row))
+            separator = ",\n" + "  " * (depth + 1) if wrap_arrays else ", "
+        write("]")
+    elif isinstance(value, (dict, list)):
+        compound = isinstance(value, dict)
+        write("{" if compound else "[")
+        indent = "  " * (depth + 1)
+        separator = "\n"
+        entries = value.items() if compound else enumerate(value)
+        for key, part in entries:
+            write(separator + indent)
+            if compound:
+                write(json.dumps(key, ensure_ascii=False) + ": ")
+            write_snbt(write, part, depth + 1, wrap_arrays)
+            separator = ",\n"
+        if value:
+            write("\n" + "  " * depth)
+        write("}" if compound else "]")
+    else:
+        write(json.dumps(value, ensure_ascii=False))
 
 
 class NbtReader:

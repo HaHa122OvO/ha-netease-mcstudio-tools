@@ -2,12 +2,14 @@
 from functools import lru_cache
 import json
 from pathlib import Path
-import tkinter as tk
-from tkinter import ttk
+from bedrock_ui.qt_api import ui as widgets
+from bedrock_ui.qt_core import Qt
+from bedrock_ui.qt_api import themed
 
 from bedrock_ui.motion import Motion
 
-from PIL import Image, ImageTk
+from PIL import Image
+from bedrock_ui.qt_api import pil_pixmap
 
 
 TEXTURE_FOLDER = Path(__file__).resolve().parents[1] / "bedrock_textures"
@@ -15,10 +17,19 @@ DEFAULT_SLICE_EDGES = (2, 2, 2, 2)
 
 
 def slice_edges(size, edge):
+    """保留不对称的边缘，空间不足时按比例压缩并留出中心像素。"""
+    def fit(first, last, extent):
+        available = max(0, extent - 1)
+        if first + last <= available:
+            return first, last
+        first = round(available * first / (first + last))
+        return first, available - first
+
     width, height = size
     left, top, right, bottom = edge
-    left, top = min(left, (width - 1) // 2), min(top, (height - 1) // 2)
-    return left, top, min(right, width - 1 - left), min(bottom, height - 1 - top)
+    left, right = fit(left, right, width)
+    top, bottom = fit(top, bottom, height)
+    return left, top, right, bottom
 
 
 def nine_slice(source, edge, size, sampling=Image.Resampling.NEAREST):
@@ -47,7 +58,6 @@ class BedrockSkin:
         self.root = root
         self.photos = {}
         self.panel_images = lru_cache(maxsize=48)(self.render_panel)
-        self.elements = {}
 
     @lru_cache(maxsize=90)
     def source(self, name):
@@ -77,7 +87,7 @@ class BedrockSkin:
         key = (name, scale)
         if key not in self.photos:
             image, _ = self.scaled(name, scale)
-            self.photos[key] = ImageTk.PhotoImage(image, master=self.root)
+            self.photos[key] = pil_pixmap(image, master=self.root)
         return self.photos[key]
 
     def icon(self, name, size=24):
@@ -87,15 +97,15 @@ class BedrockSkin:
             factor = size / max(image.size)
             image = image.resize(tuple(max(1, round(value * factor)) for value in image.size),
                                  Image.Resampling.NEAREST)
-            self.photos[key] = ImageTk.PhotoImage(image, master=self.root)
+            self.photos[key] = pil_pixmap(image, master=self.root)
         return self.photos[key]
 
     def render_panel(self, name, width, height):
         image, edge = self.scaled(name)
-        return ImageTk.PhotoImage(nine_slice(image, edge, (width, height)), master=self.root)
+        return pil_pixmap(nine_slice(image, edge, (width, height)), master=self.root)
 
     def decorate(self, frame, texture):
-        backing = tk.Label(frame, borderwidth=0, highlightthickness=0, takefocus=False, bg=frame.cget("bg"))
+        backing = widgets.Label(frame, borderwidth=0, highlightthickness=0, takefocus=False, bg=frame.cget("bg"))
         backing.place(x=0, y=0, relwidth=1, relheight=1, bordermode="outside")
         backing.lower()
 
@@ -114,48 +124,6 @@ class BedrockSkin:
         frame.bind("<Configure>", redraw, add="+")
         return backing
 
-    def element(self, style, element, texture, states=(), scale=2, sliced=True, fixed_size=None,
-                minimum=None, tile_size=None):
-        if element in style.element_names():
-            return
-        if fixed_size is not None:
-            base = self.panel_images(texture, *fixed_size)
-            variants = [(state, self.panel_images(name, *fixed_size)) for state, name in states]
-            minimum_options = {"width": minimum[0], "height": minimum[1]} if minimum else {}
-            style.element_create(element, "image", base, *variants, sticky="", **minimum_options)
-            self.elements[element] = (base, variants)
-            return
-        reference, edges = self.scaled(texture, scale)
-        if tile_size is not None:
-            # Tk 会平铺贴图中心。预先放大中心区域，
-            # 避免逐条重绘只有一个像素宽的中心条带。
-            width = max(reference.width, tile_size[0])
-            height = max(reference.height, tile_size[1])
-            base = self.panel_images(texture, width, height)
-            variants = [(state, self.panel_images(name, width, height)) for state, name in states]
-            minimum_width, minimum_height = minimum or reference.size
-            style.element_create(element, "image", base, *variants, sticky="nswe", border=edges,
-                                 width=minimum_width, height=minimum_height)
-            self.elements[element] = (base, variants)
-            return
-        args = []
-        for state, name in states:
-            if sliced:
-                variant, caps = self.scaled(name, scale)
-                if variant.size != reference.size:
-                    key = (name, scale, reference.size)
-                    if key not in self.photos:
-                        scaled = nine_slice(variant, caps, reference.size)
-                        self.photos[key] = ImageTk.PhotoImage(scaled, master=self.root)
-                    args.append((state, self.photos[key]))
-                    continue
-            args.append((state, self.image(name, scale)))
-        options = {"sticky": "nswe" if sliced else ""}
-        if sliced:
-            options["border"] = edges
-        style.element_create(element, "image", self.image(texture, scale), *args, **options)
-
-
 def skin_for(widget):
     root = widget._root()
     if not hasattr(root, "bedrock_skin"):
@@ -171,14 +139,6 @@ def pixel_icon(parent, name, size=22):
     return skin_for(parent).icon(name, size)
 
 
-def assign_element(style, style_name, current, replacement, *, source=None):
-    def replace(nodes):
-        return [(replacement if name == current else name,
-                 dict(options, children=replace(options["children"])) if "children" in options else options)
-                for name, options in nodes]
-    style.layout(style_name, replace(style.layout(source or style_name)))
-
-
 def icon_tooltip(widget, value):
     popup = None
     pending = None
@@ -188,14 +148,14 @@ def icon_tooltip(widget, value):
         pending = None
         if not widget.winfo_ismapped():
             return
-        popup = tk.Toplevel(widget)
+        popup = widgets.Toplevel(widget)
         popup.withdraw()
         popup.overrideredirect(True)
         popup.attributes("-topmost", True)
-        panel = tk.Frame(popup, bg="#25232f", padx=8, pady=5)
+        panel = widgets.Frame(popup, bg="#25232f", padx=8, pady=5)
         panel.pack()
         texture_frame(panel, "tooltip_default_background")
-        tk.Label(panel, text=value, bg="#28252f", fg="#f7f4ff", padx=5, pady=2,
+        widgets.Label(panel, text=value, bg="#28252f", fg="#f7f4ff", padx=5, pady=2,
                  font=("Microsoft YaHei UI", 9)).pack()
         popup.geometry(f"+{widget.winfo_rootx() + 10}+{widget.winfo_rooty() + widget.winfo_height() + 6}")
         popup.attributes("-alpha", 0.65)
@@ -243,17 +203,17 @@ class PixelMenu:
         label, _, state, submenu = self.entries[index]
         self.entries[index] = (label, command, state, submenu)
 
-    def tk_popup(self, x, y):
+    def popup(self, x, y):
         owner = self.parent.winfo_toplevel()
         previous_grab = owner.grab_current()
         previous_grab_type = previous_grab.grab_status() if previous_grab is not None else None
         previous_focus = self.parent if self.resume_selection else owner.focus_get()
-        window = tk.Toplevel(owner)
+        window = widgets.Toplevel(owner)
         self.window = window
         window.withdraw()
-        window.overrideredirect(True)
+        window.setWindowFlags(Qt.Popup | Qt.FramelessWindowHint)
         window.transient(owner)
-        panel = tk.Frame(window, bg="#333335", padx=5, pady=5,
+        panel = widgets.Frame(window, bg="#333335", padx=5, pady=5,
                          highlightthickness=2, highlightbackground="#151515")
         panel.pack(fill="both", expand=True)
         skin_for(panel).decorate(panel, "tooltip_default_background")
@@ -301,7 +261,7 @@ class PixelMenu:
                 entries = [("‹ 返回", None, "normal", None), None, *entries]
             for index, entry in enumerate(entries):
                 if entry is None:
-                    tk.Frame(panel, bg="#727272", height=1).pack(fill="x", pady=3, padx=4)
+                    widgets.Frame(panel, bg="#727272", height=1).pack(fill="x", pady=3, padx=4)
                     continue
                 label, command, state, submenu = entry
                 if index == 0 and parent_entries is not None:
@@ -310,11 +270,8 @@ class PixelMenu:
                     action = lambda sub=submenu: display(sub.entries, entries)
                 else:
                     action = lambda selected=command: invoke(selected)
-                control = tk.Button(panel, text=label + ("  ›" if submenu else ""), command=action,
-                                    bg="#333335", fg="#ffffff", activebackground="#595b5d",
-                                    activeforeground="#ffffff", disabledforeground="#a0a0a0",
-                                    relief="flat", bd=0, highlightthickness=1, highlightbackground="#333335",
-                                    highlightcolor="#c4c4c4", anchor="w", padx=10, pady=5,
+                control = widgets.Button(panel, text=label + ("  ›" if submenu else ""), command=action,
+                                    style="Menu.TButton",
                                     state=state, font=("Microsoft YaHei UI", 10))
                 control.pack(fill="x")
                 if state == "normal":
@@ -323,26 +280,12 @@ class PixelMenu:
             window.update_idletasks()
             left = min(x, max(0, window.winfo_screenwidth() - window.winfo_reqwidth()))
             top = min(y, max(0, window.winfo_screenheight() - window.winfo_reqheight()))
-            window.geometry(f"+{left}+{top}")
+            window.geometry(f"{window.winfo_reqwidth()}x{window.winfo_reqheight()}+{left}+{top}")
             if buttons:
                 buttons[0].focus_set()
 
-        def outside(event):
-            under_pointer = window.winfo_containing(event.x_root, event.y_root)
-            pointed_window = under_pointer.winfo_toplevel() if under_pointer is not None else None
-            if pointed_window is not window:
-                closed = finish(restore_text_focus=pointed_window is owner)
-                # 把关闭菜单时的左键按下交还给原文本控件，拖动可直接开始新选区。
-                if closed and self.resume_selection and event.num == 1 and under_pointer is self.parent:
-                    under_pointer.event_generate("<ButtonPress-1>", x=event.x_root - under_pointer.winfo_rootx(),
-                                                 y=event.y_root - under_pointer.winfo_rooty(), rootx=event.x_root,
-                                                 rooty=event.y_root, state=event.state, sendevent=True)
-                return "break"
-
-        window.bind("<ButtonPress-1>", outside, add="+")
-        window.bind("<ButtonRelease-3>", outside, add="+")
+        window.bind("<Unmap>", lambda _: window.after_idle(finish))
         window.bind("<Escape>", lambda _: finish(restore_text_focus=True))
-        window.protocol("WM_DELETE_WINDOW", finish)
         window.bind("<Up>", lambda _: navigate(-1))
         window.bind("<Down>", lambda _: navigate(1))
         display(self.entries)

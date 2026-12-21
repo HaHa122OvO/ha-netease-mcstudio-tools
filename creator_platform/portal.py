@@ -7,9 +7,9 @@ from queue import Empty, Queue
 import subprocess
 import sys
 import threading
-import tkinter as tk
+from bedrock_ui.qt_api import ui as widgets
 import webbrowser
-from tkinter import ttk
+from bedrock_ui.qt_api import themed
 
 from bedrock_ui.motion import PageTransition
 from bedrock_ui.navigation import PageNavigation, SearchField, filter_choice
@@ -22,7 +22,7 @@ from creator_platform.channels import FeedbackPage, MailPage, detail_dialog, rea
 from creator_platform.forms import CommandForm, WorkEditor, apply_work_manifest, choice_labels
 from creator_platform.insights import RANK_KINDS, RANK_TYPES, InsightsPage, ProfilePage, RankingPage
 from creator_platform.layout import (BACKGROUND, CYAN, DASHBOARD_RANK_LIMIT, GOLD, GREEN, MUTED, RAIL, RED, SURFACE,
-                                  Dashboard, WorkList, button, configure_portal, date_text,
+                                  Dashboard, WorkList, button, date_text,
                                   heading, label, plain_text, platform_link)
 from bedrock_ui.dialogs import CenteredDialog, messagebox, simpledialog
 
@@ -124,10 +124,9 @@ class CreatorPortalPage:
         self.tools_loaded = False
         self.tools_requested = False
         self.compact = None
-        configure_portal(panel)
-        self.shell = tk.Frame(panel, bg=BACKGROUND)
+        self.shell = widgets.Frame(panel, bg=BACKGROUND)
         self.shell.pack(fill="both", expand=True)
-        top = tk.Frame(self.shell, bg=SURFACE, padx=15, pady=9)
+        top = widgets.Frame(self.shell, bg=SURFACE, padx=15, pady=9)
         top.pack(fill="x", pady=(0, 10))
         label(top, "开发者平台", size=13, bold=True).pack(side="left")
         self.breadcrumb = label(top, "", color=CYAN)
@@ -139,18 +138,18 @@ class CreatorPortalPage:
         self.refresh_button = button(top, "刷新会话", lambda: self.activate(force=True), quiet=True)
         self.refresh_button.pack(side="right", padx=(0, 4))
 
-        footer = tk.Frame(self.shell, bg=RAIL, padx=11, pady=6)
+        footer = widgets.Frame(self.shell, bg=RAIL, padx=11, pady=6)
         footer.pack(side="bottom", fill="x", pady=(10, 0))
         self.status = label(footer, "正在检查本机登录会话…", color=MUTED, size=9)
         self.status.pack(side="left", fill="x", expand=True)
-        self.progress = ttk.Progressbar(footer, length=94, mode="indeterminate",
+        self.progress = themed.Progressbar(footer, length=94, mode="indeterminate",
                                         style="Portal.Horizontal.TProgressbar")
-        self.workspace = tk.Frame(self.shell, bg=BACKGROUND)
+        self.workspace = widgets.Frame(self.shell, bg=BACKGROUND)
         self.workspace.pack(fill="both", expand=True)
         self.workspace.columnconfigure(1, weight=1)
         self.workspace.rowconfigure(1, weight=1)
-        self.rail = tk.Frame(self.workspace, bg=RAIL, padx=6, pady=5)
-        self.stage = tk.Frame(self.workspace, bg=BACKGROUND)
+        self.rail = widgets.Frame(self.workspace, bg=RAIL, padx=6, pady=5)
+        self.stage = widgets.Frame(self.workspace, bg=BACKGROUND)
         self.stage.grid(row=1, column=1, sticky="nsew")
         self.view_transition = PageTransition(self.stage)
         self.nav = {}
@@ -169,7 +168,7 @@ class CreatorPortalPage:
                                    rank_changed=self.refresh_dashboard_rank, rank_types=RANK_TYPES, rank_kinds=RANK_KINDS,
                                    open_mobile=self.show_mobile_tools, open_agreement=self.show_platform_agreement,
                                    open_social=self.show_platform_social)
-        self.works_panel = tk.Frame(self.stage, bg=BACKGROUND)
+        self.works_panel = widgets.Frame(self.stage, bg=BACKGROUND)
         self.build_works()
         self.feedback = FeedbackPage(self.stage, self.submit, self.submit_player, lambda: self.signed_in,
                                      CATEGORIES, self.open_review_mail, self.load_active)
@@ -177,10 +176,10 @@ class CreatorPortalPage:
         self.insights = InsightsPage(self.stage, self.start_request, lambda: self.signed_in, self.client)
         self.ranking = RankingPage(self.stage, self.submit, lambda: self.signed_in)
         self.profile = ProfilePage(self.stage, self.submit, lambda: self.signed_in)
-        self.tools_panel = tk.Frame(self.stage, bg=BACKGROUND)
+        self.tools_panel = widgets.Frame(self.stage, bg=BACKGROUND)
         tools_header = heading(self.tools_panel, "其它工具", "管理草稿、上传任务与资源素材")
         button(tools_header, "上传任务…", self.open_upload_jobs, quiet=True).pack(side="right")
-        tools_body = ttk.Frame(self.tools_panel, padding=10)
+        tools_body = themed.Frame(self.tools_panel, padding=10)
         tools_body.pack(fill="both", expand=True)
         self.tool_form = CommandForm(tools_body, self.submit)
         self.views = {"dashboard": self.dashboard, "works": self.works_panel, "feedback": self.feedback,
@@ -188,15 +187,16 @@ class CreatorPortalPage:
                       "profile": self.profile, "tools": self.tools_panel}
         self.open_view("dashboard")
         self.update_controls()
+        self.workspace.after_idle(self.reflow)
 
     def build_works(self):
         bar = heading(self.works_panel, "上架与资源管理", "管理线上作品、自测、审核和上架")
         self.create_button = button(bar, "发布新资源", lambda: self.edit_work(new=True), primary=True)
         self.create_button.pack(side="right")
-        filters = tk.Frame(self.works_panel, bg=SURFACE, padx=10, pady=8)
+        filters = widgets.Frame(self.works_panel, bg=SURFACE, padx=10, pady=8)
         filters.pack(fill="x", pady=(0, 10))
 
-        categories = tk.Frame(self.works_panel, bg=BACKGROUND)
+        categories = widgets.Frame(self.works_panel, bg=BACKGROUND)
         categories.pack(fill="x", before=filters, pady=(0, 8))
         self.work_type = next(iter(WORK_TYPES))
         self.work_type_buttons = {}
@@ -222,7 +222,7 @@ class CreatorPortalPage:
                               self.row_menu, self.load_active)
         self.works.pack(fill="both", expand=True)
 
-        navigation = tk.Frame(self.works_panel, bg=BACKGROUND)
+        navigation = widgets.Frame(self.works_panel, bg=BACKGROUND)
         navigation.pack(fill="x", pady=(8, 0))
         self.page_text = label(navigation, "共 0 件作品", color=MUTED)
         self.page_text.pack(side="left")
@@ -230,8 +230,9 @@ class CreatorPortalPage:
                                          style="PortalQuiet.TButton", on_jump=self.jump_page, entry_style="Portal.TEntry")
         self.navigation.pack(side="right")
 
-    def reflow(self, event):
-        compact = event.width < 930
+    def reflow(self, event=None):
+        width = event.width if event is not None else self.workspace.winfo_width()
+        compact = width < 930
         if compact == self.compact:
             return
         self.compact = compact
@@ -754,7 +755,7 @@ class CreatorPortalPage:
             menu.add_command(label=SORT_TITLE, command=lambda: self.open_lobby_config(item, sorting=True))
         menu.add_command(label="审核反馈", command=lambda: self.review_feedback(item))
         menu.add_command(label="复制作品编号", command=lambda: self.copy_work_id(item[1]))
-        menu.tk_popup(*(location or (anchor.winfo_rootx(), anchor.winfo_rooty() + 28)))
+        menu.popup(*(location or (anchor.winfo_rootx(), anchor.winfo_rooty() + 28)))
 
     def open_lobby_config(self, item, *, sorting=False):
         if not self.signed_in or self.pending is not None:
@@ -860,7 +861,7 @@ class CreatorPortalPage:
         phases = {"prepared": "等待上传", "uploading": "上传中断", "save_queue": "保存待排队确认",
                   "saving": "保存结果待核对", "unknown": "保存结果待核对", "saved": "已保存",
                   "reviewing": "提审结果待核对", "review_queue": "提审待排队确认", "complete": "已完成"}
-        buttons = tk.Frame(panel, bg=BACKGROUND)
+        buttons = widgets.Frame(panel, bg=BACKGROUND)
         buttons.pack(side="bottom", fill="x", pady=(8, 0))
         summary = label(buttons, "正在读取任务…", color=MUTED)
         summary.pack(side="left", fill="x", expand=True)
@@ -952,11 +953,11 @@ class CreatorPortalPage:
             return
         dialog = CenteredDialog(self.panel.winfo_toplevel(), "作品操作")
         dialog.geometry(f"510x{min(380, 150 + len(actions) * 14)}")
-        box = tk.Frame(dialog, bg=BACKGROUND, padx=14, pady=9)
+        box = widgets.Frame(dialog, bg=BACKGROUND, padx=14, pady=9)
         box.pack(fill="both", expand=True)
         label(box, name, size=16, bold=True, wraplength=460).pack(fill="x")
         label(box, identifier, color=MUTED).pack(fill="x", pady=(3, 10))
-        controls = tk.Frame(box, bg=BACKGROUND)
+        controls = widgets.Frame(box, bg=BACKGROUND)
         controls.pack(fill="x")
         controls.columnconfigure((0, 1), weight=1)
         for pos, action in enumerate(actions):

@@ -4,6 +4,8 @@ COMPONENT_NAMES = {
     "minecraft:effect": "状态效果", "minecraft:item": "物品定义", "minecraft:block": "方块定义",
     "minecraft:entity": "实体行为", "minecraft:client_entity": "实体外观", "minecraft:attachable": "附着物定义",
     "minecraft:particle_color": "粒子颜色", "minecraft:icon": "图标",
+    "netease:dimension_info": "网易维度配置", "minecraft:dimension": "基岩版维度配置",
+    "netease:large_feature_pool": "结构池配置", "netease:large_feature_rules": "大型特征生成规则",
     "minecraft:allow_off_hand": "允许副手使用", "minecraft:foil": "附魔光效", "minecraft:food": "食物属性",
     "minecraft:hand_equipped": "手持渲染", "minecraft:hover_text_color": "悬浮文字颜色",
     "minecraft:max_damage": "耐久度", "minecraft:max_stack_size": "最大堆叠数量",
@@ -65,6 +67,11 @@ FIELD_NAMES = {
     "entitySize": "实体显示大小", "offset": "偏移", "molang_dict": "Molang 表达式",
     "contentTextSize": "正文大小", "sortnum": "排序优先级",
     "entityType": "实体标识符", "itemName": "物品标识符", "enum": "枚举名称", "values": "可选值",
+    "groups": "分组列表", "group_name": "分组名称", "min_delay": "最小延迟", "max_delay": "最大延迟",
+    "pool": "候选结构", "end_pool": "终结结构池", "structure_name": "结构名称", "match_terrain": "对齐地形",
+    "place_pool": "起始结构池", "allowed_biomes": "允许的群系标签", "town_spacing": "区块间距",
+    "min_town_separation": "最小间距", "max_depth": "最大拼接深度", "center_pool_rotation": "允许旋转角度",
+    "ignore_fit_in_context": "允许与已有结构重叠", "weight": "权重",
 }
 
 COMPONENT_HINTS = {
@@ -77,6 +84,15 @@ COMPONENT_HINTS = {
     ("方块", "minecraft:light_emission"): "方块发光等级为 0 至 15。",
     ("方块", "minecraft:loot"): "选择行为包内的掉落表 JSON。",
 }
+
+CLIENT_ENTITY_FIELDS = {
+    ("description", "spawn_egg"): ("刷怪蛋外观", "设置该实体刷怪蛋的图标。可用底色和叠加色配色，也可指定贴图。"),
+    ("description", "spawn_egg", "base_color"): ("刷怪蛋底色", "刷怪蛋图标的底色，填写 #RRGGBB 颜色，例如 #53443E。"),
+    ("description", "spawn_egg", "overlay_color"): ("刷怪蛋叠加色", "刷怪蛋图标花纹的颜色，填写 #RRGGBB 颜色，例如 #2E6854。"),
+    ("description", "spawn_egg", "texture"): ("刷怪蛋贴图键", "填写资源包 textures/item_texture.json 中登记的贴图键。"),
+    ("description", "spawn_egg", "texture_index"): ("刷怪蛋贴图索引", "同一贴图键有多个贴图时，从 0 开始选择。省略时使用第一个。"),
+}
+
 
 BOOK_PAGE_TYPES = {"entityPage": "生物页", "highlightPage": "轮播物品页", "imagePage": "图片页",
                    "tableRecipePage": "合成配方页", "textPage": "文本页"}
@@ -160,6 +176,12 @@ COMMAND_TYPES = {
 ARMOR_SLOTS = {-1: "默认", 0: "头盔", 1: "胸甲", 2: "护腿", 3: "靴子"}
 SOUND_CATEGORIES = {"hostile": "敌对生物", "neutral": "中立生物", "ambient": "环境", "music": "音乐",
                     "ui": "界面", "weather": "天气", "player": "玩家", "block": "方块", "record": "唱片"}
+MUSIC_SCENES = {"creative": "创造模式", "credits": "终末之诗", "crimson_forest": "绯红森林",
+                "dripstone_caves": "溶洞", "end": "末地", "endboss": "末影龙", "frozen_peaks": "冰封山峰",
+                "game": "常规游戏", "grove": "雪地", "hell": "下界荒地", "jagged_peaks": "尖峭山峰",
+                "lush_caves": "繁茂洞穴", "meadow": "草甸", "menu": "主菜单", "nether": "下界",
+                "snowy_slopes": "积雪的山坡", "soulsand_valley": "灵魂沙峡谷",
+                "stony_peaks": "裸岩山峰", "water": "水下"}
 PERMISSIONS = {"any": "所有人", "game_directors": "操作员及命令方块", "admin": "操作员", "host": "服务器主机",
                "owner": "专用服务器"}
 WEAPON_TYPES = {"sword": "剑", "shovel": "铲", "pickaxe": "镐", "hatchet": "斧", "hoe": "锄头"}
@@ -188,8 +210,17 @@ def command_arg(path):
     return bool(path and path[0] in COMMAND_ARGS)
 
 
+def client_entity_field(kind, path):
+    if kind == "实体" and path[:1] == ("minecraft:client_entity",):
+        return CLIENT_ENTITY_FIELDS.get(path[1:])
+    return None
+
+
 def field_name(kind, path):
     "覆盖同名字段在具体配置里的显示方式。"
+    entry = client_entity_field(kind, path)
+    if entry is not None:
+        return entry[0]
     key = path[-1]
     if kind == "自定义命令":
         if key in COMMAND_ARGS:
@@ -199,6 +230,17 @@ def field_name(kind, path):
                     "description": "指令描述", "type": "参数类型"}[key]
     if kind == "书本" and len(path) == 3 and path[0] == "pages" and key == "type":
         return "页面类型"
+    if kind == "音乐" and len(path) == 1:
+        return MUSIC_SCENES.get(key)
+    if kind == "物品分组":
+        if key == "list":
+            return "分组物品"
+        if key == "icon":
+            return "分组图标物品"
+    if kind == "结构池" and key == "path":
+        return "结构文件"
+    if kind == "大型特征生成" and key == "height":
+        return "生成高度"
     if kind == "声音":
         if key == "category":
             return "音效分类"
@@ -207,6 +249,13 @@ def field_name(kind, path):
     if kind == "状态效果" and "minecraft:particle_color" in path and type(key) is int and 0 <= key < 3:
         return ("红色（R）", "绿色（G）", "蓝色（B）")[key]
     return COMPONENT_NAMES.get(key) or FIELD_NAMES.get(key)
+
+
+def field_hint(kind, path):
+    entry = client_entity_field(kind, path)
+    if entry is not None:
+        return entry[1]
+    return COMPONENT_HINTS.get((kind, path[-1]), "") if path else ""
 
 
 def enum_choices(kind, path):
@@ -232,6 +281,10 @@ def enum_choices(kind, path):
             return USE_ANIMATIONS
     if kind == "声音" and key == "category":
         return SOUND_CATEGORIES
+    if kind == "大型特征生成" and len(path) >= 2 and path[-2] == "center_pool_rotation" and type(key) is int:
+        return {angle: f"{angle}°" for angle in (0, 90, 180, 270)}
+    if kind == "自定义维度" and key == "netease:dimension_type":
+        return {"minecraft:overworld": "主世界", "minecraft:nether": "下界", "minecraft:the_end": "末地"}
     if kind == "方块" and "netease:render_layer" in path and key == "value":
         return RENDER_LAYERS
     return {}

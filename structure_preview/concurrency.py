@@ -8,7 +8,7 @@ from time import monotonic, sleep
 
 
 @contextmanager
-def exclusive_structure_change(target, kind):
+def exclusive_structure_change(target, kind, *, busy_message="该结构文件或编辑会话正在写入，请稍后重试"):
     canonical = os.path.normcase(str(Path(target).resolve()))
     token = sha256(f"{kind}:{canonical}".encode()).hexdigest()
     root = Path(gettempdir())/"ha-menu-structure-locks"
@@ -30,7 +30,7 @@ def exclusive_structure_change(target, kind):
                 break
             except OSError as error:
                 if monotonic() >= deadline:
-                    raise ValueError("该结构文件或编辑会话正在写入，请稍后重试") from error
+                    raise ValueError(busy_message) from error
                 sleep(0.05)
         try:
             yield

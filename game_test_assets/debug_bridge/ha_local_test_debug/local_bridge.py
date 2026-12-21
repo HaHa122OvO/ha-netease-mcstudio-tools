@@ -8,7 +8,7 @@ import traceback
 
 from . import python_log
 from .event_capture import EventCapture
-from .script_output import as_unicode, run_script
+from .script_output import as_unicode, output_fields, run_script
 
 
 EVENT_ACTIONS = ("listen_event", "unlisten_event", "list_event_listeners", "get_event_log")
@@ -31,22 +31,24 @@ class LocalBridge(object):
         self.tagging_logs = False
         if self.dir and self.token:
             with open(self.ready, "w") as stream:
-                stream.write("6" if side == "client" else "5")
+                stream.write("7")
             python_log.acquire()
             self.tagging_logs = True
 
-    def respond(self, request_id, success, value, data=None, quiet=False):
+    def respond(self, request_id, success, value, data=None, quiet=False, output=None):
         result = {"request_id": request_id, "success": success, "message": as_unicode(value)[:65536]}
         if data is not None:
             result["data"] = data
         if quiet:
             result["quiet"] = True
+        if output is not None:
+            result.update(output)
         temporary = self.result + ".tmp"
         with open(temporary, "wb") as stream:
             stream.write(json.dumps(result))
         os.rename(temporary, self.result)
 
-    def execute_file(self, options):
+    def execute_file(self, options, output=None):
         source = base64.b64decode(options["source"])
         if len(source) > 131072:
             raise ValueError("Python file is bigger than 128 KiB")
@@ -61,7 +63,7 @@ class LocalBridge(object):
         old_path = sys.path[:]
         sys.path.insert(0, directory)
         try:
-            return run_script(code, self.globals)
+            return run_script(code, self.globals, output=output)
         finally:
             sys.path[:] = old_path
             for name, value in (("__file__", old_file), ("__name__", old_name)):
@@ -126,6 +128,7 @@ class LocalBridge(object):
         if self.ticks % 8 or not self.dir or not self.token or not os.path.isfile(self.request):
             return
         request_id = None
+        captured = None
         try:
             with open(self.request, "rb") as stream:
                 raw = stream.read(300000)
@@ -136,15 +139,17 @@ class LocalBridge(object):
             request_id = request.get("request_id")
             action = request.get("action")
             options = request.get("options", {})
+            if action in ("execute", "execute_file") and options.get("capture_output"):
+                captured = {}
             if action == "execute":
                 code = request.get("code", "")
                 if len(code.encode("utf-8")) > 32768:
                     raise ValueError("Python fragment is too large")
-                success, output = run_script(compile(code, "<HaLocalTest>", "exec"), self.globals)
-                self.respond(request_id, success, output or "Python executed")
+                success, output = run_script(compile(code, "<HaLocalTest>", "exec"), self.globals, output=captured)
+                self.respond(request_id, success, output or "Python executed", output=captured)
             elif action == "execute_file":
-                success, output = self.execute_file(options)
-                self.respond(request_id, success, output or "Python file executed")
+                success, output = self.execute_file(options, captured)
+                self.respond(request_id, success, output or "Python file executed", output=captured)
             elif action in EVENT_ACTIONS:
                 self.respond(request_id, True, action, self.events.run(action, options))
             elif action == "reload_modules":
@@ -190,7 +195,10 @@ class LocalBridge(object):
                 raise ValueError("Unsupported action: %s" % action)
         except Exception:
             if not os.path.isfile(self.result):
-                self.respond(request_id, False, traceback.format_exc())
+                message = as_unicode(traceback.format_exc())
+                if captured is not None and not captured:
+                    captured = output_fields(message[:65536], len(message) > 65536)
+                self.respond(request_id, False, message, output=captured)
 
     def destroy(self):
         try:

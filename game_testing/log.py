@@ -1,6 +1,6 @@
 "查看本地测试客户端的输出，按游戏进程保存和显示"
-from bisect import bisect_left
-from collections import defaultdict, deque
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass
@@ -14,8 +14,10 @@ import re
 import subprocess
 import threading
 from time import monotonic
-import tkinter as tk
-from tkinter import font, ttk
+from bedrock_ui.qt_api import ui as widgets
+from bedrock_ui.qt_api import font, themed
+from bedrock_ui.qt_core import G
+from bedrock_ui.qt_text import PlainText
 
 import ntsecuritycon
 import pywintypes
@@ -66,7 +68,12 @@ LOG_COLORS = {
 ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 MAX_DISPLAY_LINES = 3500
 LOG_BATCH_LINES = 256
-SUPPLEMENTARY_CHAR = re.compile(r"[\U00010000-\U0010FFFF]")
+LOG_PAINT_LINES = 48
+LOG_PAINT_CHARS = 24000
+LOG_PAINT_SECONDS = 0.010
+LOG_READ_BYTES = 65536
+LOG_REPLAY_BYTES = 750000
+LOG_WORKERS = ThreadPoolExecutor(max_workers=2, thread_name_prefix="game-log")
 MUTED_LOG_TAG = "repeat_count"
 SEARCH_MATCH_TAG = "search_match"
 LOG_ALL, LOG_PYTHON, LOG_JSON, LOG_PYTHON_JSON = "全部日志", "仅 Python", "仅 JSON", "Python / JSON"
@@ -351,10 +358,10 @@ def log_value_spans(line, start, level):
             yield match.start(), match.end(), tag
 
 
-def log_insert_args(line, level, header, suffix=""):
-    "构建一组 Tk 文本片段和标签，保留日志原文"
+def log_parts(line, level, header):
+    """生成保留原文的日志颜色片段。"""
     if level == "ERROR":
-        return [line + suffix + "\n", ("ERROR",)]
+        return [(line + "\n", level)]
     level_tag = "info_label" if level == "INFO" else level
     highlights = []
     for name, tag in (("origin", "source"), ("native_time", "timestamp"), ("native_level", level_tag),
@@ -367,31 +374,34 @@ def log_insert_args(line, level, header, suffix=""):
     cursor = 0
     for start, end, tag in highlights:
         if start > cursor:
-            parts.extend((line[cursor:start], (level,)))
-        parts.extend((line[start:end], (tag,)))
+            parts.append((line[cursor:start], level))
+        parts.append((line[start:end], tag))
         cursor = end
-    if suffix:
-        parts.extend((line[cursor:], (level,), suffix, (MUTED_LOG_TAG,), "\n", (level,)))
-    else:
-        parts.extend((line[cursor:] + "\n", (level,)))
+    parts.append((line[cursor:] + "\n", level))
     return parts
 
 
-def insert_log_batch(widget, args, column_width):
-    row, column = map(int, widget.index("end-1c").split("."))
-    ranges = defaultdict(list)
-    for value, (tag,) in zip(args[::2], args[1::2]):
-        if value.endswith("\n"):
-            next_row, next_column = row + 1, 0
-        else:
-            extra = sum(1 for _ in SUPPLEMENTARY_CHAR.finditer(value)) if column_width == 2 else 0
-            next_row, next_column = row, column + len(value) + extra
-        if value and tag != "INFO":
-            ranges[tag].extend((f"{row}.{column}", f"{next_row}.{next_column}"))
-        row, column = next_row, next_column
-    widget.insert("end", "".join(args[::2]), ())
-    for tag, indices in ranges.items():
-        widget.tag_add(tag, *indices)
+def search_log_parts(parts, spans):
+    """在颜色片段上叠加搜索命中，避免依赖 Qt 的字符坐标。"""
+    span_iter = iter((a, b) for a, b in spans if a < b)
+    span = next(span_iter, None)
+    offset = 0
+    for value, tag in parts:
+        end = offset + len(value)
+        start = offset
+        while span is not None and span[0] < end:
+            left, right = max(start, span[0]), min(end, span[1])
+            if left > start:
+                yield value[start - offset:left - offset], tag
+            if right > left:
+                yield value[left - offset:right - offset], SEARCH_MATCH_TAG
+            start = right
+            if span[1] > end:
+                break
+            span = next(span_iter, None)
+        if start < end:
+            yield value[start - offset:], tag
+        offset = end
 
 
 def is_python_json_log(line, previous=False, matcher=PYTHON_JSON_LOG):
@@ -400,30 +410,128 @@ def is_python_json_log(line, previous=False, matcher=PYTHON_JSON_LOG):
     return bool(previous and not LOG_RECORD.match(line) and SCRIPT_CONTINUATION.match(line))
 
 
+@dataclass(frozen=True)
+class LogCursor:
+    offset: int = 0
+    pending: bytes = b""
+    level: str = "INFO"
+    previous_source: bool = False
+    skip_fragment: bool = False
+
+
+@dataclass
+class LogRow:
+    key: str | None
+    parts: list
+    length: int
+    count: int = 1
+
+
+def load_log_chunk(path, cursor, floor, limit, rewind, exited, matcher, warnings_only, pattern):
+    """在工作线程读取、筛选并解析一批日志。"""
+    try:
+        source = path.open("rb")
+    except FileNotFoundError:
+        return (LogCursor() if rewind else cursor), [], False, floor
+    with source:
+        size = os.fstat(source.fileno()).st_size
+        if size < cursor.offset:
+            cursor = LogCursor()
+        if size < floor:
+            floor = 0
+        if limit is not None:
+            limit = min(limit, size)
+        if rewind:
+            start = max(floor, (size if limit is None else limit) - LOG_REPLAY_BYTES)
+            skip_fragment = False
+            if start > floor:
+                source.seek(start - 1)
+                skip_fragment = source.read(1) != b"\n"
+            cursor = LogCursor(offset=start, skip_fragment=skip_fragment)
+        offset, pending, level = cursor.offset, cursor.pending, cursor.level
+        previous_source, skip_fragment = cursor.previous_source, cursor.skip_fragment
+        if b"\n" not in pending and offset < size and (limit is None or offset < limit):
+            count = min(LOG_READ_BYTES, (size if limit is None else limit) - offset)
+            source.seek(offset)
+            data = source.read(count)
+            offset += len(data)
+            pending += data
+    chunks = pending.split(b"\n", LOG_BATCH_LINES)
+    pending = chunks.pop()
+    if not chunks and (len(pending) >= LOG_READ_BYTES * 4 or exited and offset >= size) and pending:
+        chunks, pending = [pending], b""
+    if skip_fragment and chunks:
+        chunks.pop(0)
+        skip_fragment = False
+    rows = []
+    for raw in chunks:
+        line = ANSI.sub("", read_log(raw)).rstrip("\r")
+        header = LOG_HEADER.match(line)
+        level = log_level(line, level, header)
+        previous_source = matcher is None or is_python_json_log(line, previous_source, matcher)
+        if not previous_source or warnings_only and level not in ALERT_LEVELS:
+            continue
+        spans = [match.span() for match in pattern.finditer(line)] if pattern else ()
+        if pattern and not spans:
+            continue
+        stamp = LOG_TIMESTAMP.match(line)
+        key = stamp[1] + line[stamp.end():] if stamp else None
+        if key is not None and rows and rows[-1].key == key:
+            rows[-1].count += 1
+            continue
+        parts = log_parts(line, level, header)
+        rows.append(LogRow(key, list(search_log_parts(parts, spans)) if spans else parts, len(line) + 1))
+    backlog = b"\n" in pending or offset < (size if limit is None else limit) or (
+        exited and offset >= size and bool(pending))
+    return LogCursor(offset, pending, level, previous_source, skip_fragment), rows, backlog, floor
+
+
+class GameLogText(PlainText):
+    """用 Qt 字符格式追加日志，避免每次重算已有行的标签。"""
+
+    def __init__(self, parent, **options):
+        super().__init__(parent, **options)
+        self.document().setMaximumBlockCount(MAX_DISPLAY_LINES + 1)
+        for tag, color in LOG_COLORS.items():
+            self.tag_configure(tag, foreground=color)
+        self.tag_configure(MUTED_LOG_TAG, foreground="#a4a4a9")
+        self.tag_configure(SEARCH_MATCH_TAG, background="#e6bd61", foreground=FIELD)
+        self.formats = {tag: self._format(tag) for tag in self.tag_styles}
+
+    def cursor_at_end(self):
+        return self.cursor_at(self.end())
+
+    def append_parts(self, cursor, parts):
+        for value, tag in parts:
+            if value:
+                cursor.insertText(value, self.formats[tag])
+
+
 class LogTab:
     def __init__(self, notebook, session):
         self.session = session
         self.monitor = ProcessMonitor(session.process)
         self.opened_at = monotonic()
-        self.offset = 0
+        self.log_cursor = LogCursor()
         self.cleared_until = 0
-        self.pending = b""
-        self.pending_lines = deque()
-        self.level = "INFO"
-        self.previous_source = False
-        self.paused = tk.BooleanVar()
+        self.log_reader = None
+        self.log_rows = deque()
+        self.rewind_log = False
+        self.next_log_read = 0.0
+        self.next_status_update = 0.0
+        self.paused = widgets.BooleanVar()
         self.replay_until = None
-        self.query = tk.StringVar()
-        self.case_sensitive = tk.BooleanVar()
-        self.whole_word = tk.BooleanVar()
-        self.use_regex = tk.BooleanVar()
-        self.search_error = tk.StringVar()
+        self.query = widgets.StringVar()
+        self.case_sensitive = widgets.BooleanVar()
+        self.whole_word = widgets.BooleanVar()
+        self.use_regex = widgets.BooleanVar()
+        self.search_error = widgets.StringVar()
         self.search_pattern = None
         self.search_job = None
-        self.errors_only = tk.BooleanVar()
-        self.source_mode = tk.StringVar(value=LOG_PYTHON)
-        self.status = tk.StringVar()
-        self.debug_status = tk.StringVar(value="等待测试世界连接…" if session.debug else
+        self.errors_only = widgets.BooleanVar()
+        self.source_mode = widgets.StringVar(value=LOG_PYTHON)
+        self.status = widgets.StringVar()
+        self.debug_status = widgets.StringVar(value="等待测试世界连接…" if session.debug else
                                          "该会话未启用本地调试。请重新启动测试并勾选「启用本地调试」。")
         self.debug_connection = "等待测试世界连接…"
         self.debug_history = deque(maxlen=20)
@@ -433,27 +541,27 @@ class LogTab:
         self.send_updates = Queue()
         self.debug_actions = []
         self.sending = False
-        self.automatic_reload = tk.BooleanVar()
+        self.automatic_reload = widgets.BooleanVar()
         self.watch_stop = None
         self.watch_messages = Queue()
-        self.panel = ttk.Frame(notebook, padding=10)
+        self.panel = themed.Frame(notebook, padding=10)
         full_title = font.Font(root=notebook, font=(FONT, 10))
         title = session.name
         while len(title) > 1 and full_title.measure(title + "…") > 220:
             title = title[:-1]
         notebook.add(self.panel, text=title + ("…" if title != session.name else ""))
         self.build_monitor()
-        bar = ttk.Frame(self.panel)
+        bar = themed.Frame(self.panel)
         bar.pack(fill="x", pady=(0, 8))
-        ttk.Button(bar, text="打开日志文件", command=self.open_log).pack(side="right", padx=(8, 0))
+        themed.Button(bar, text="打开日志文件", command=self.open_log).pack(side="right", padx=(8, 0))
         self.folder_icon = pixel_icon(self.panel, "storageIconColor", 18)
-        ttk.Button(bar, text="日志目录", image=self.folder_icon or "", compound="left",
+        themed.Button(bar, text="日志目录", image=self.folder_icon or "", compound="left",
                    command=lambda: self.open_log(directory=True)).pack(side="right", padx=(8, 0))
         self.exit_icon = pixel_icon(self.panel, "icon_import", 18)
         self.exit_menu = PixelMenu(bar)
         self.exit_menu.add_command(label="优雅退出", command=lambda: self.session.request_window_exit())
         self.exit_menu.add_command(label="强制退出…", command=self.confirm_force_exit)
-        self.exit_tools_button = ttk.Button(bar, text="退出选项", image=self.exit_icon or "",
+        self.exit_tools_button = themed.Button(bar, text="退出选项", image=self.exit_icon or "",
                                             compound="left", command=self.open_exit_menu)
         self.exit_tools_button.pack(side="right", padx=(6, 0))
         icon_tooltip(self.exit_tools_button, "优雅退出或强制退出当前测试游戏")
@@ -461,50 +569,44 @@ class LogTab:
         for action, label in reversed(tuple(WORLD_ACTIONS.items())):
             joining = action == "start_local_game"
             handler = self.choose_join_world if joining else lambda: self.send(WORLD_SIDE, "quit_local_game")
-            control = ttk.Button(bar, text=label + ("…" if joining else ""), command=handler)
+            control = themed.Button(bar, text=label + ("…" if joining else ""), command=handler)
             control.state(("disabled",))
             control.pack(side="right", padx=(6, 0))
             self.world_buttons[action] = control
             icon_tooltip(control, "选择要加入的本地存档" if joining else "退出存档并保留游戏进程")
         if (session.world / PYCHARM_ATTACH).is_file():
-            ttk.Button(bar, text="复制 PyCharm 附加配置", command=self.copy_pycharm_attach).pack(side="right", padx=(8, 0))
-        search = ttk.Frame(self.panel)
+            themed.Button(bar, text="复制 PyCharm 附加配置", command=self.copy_pycharm_attach).pack(side="right", padx=(8, 0))
+        search = themed.Frame(self.panel)
         search.pack(fill="x", pady=(0, 8))
         SearchField(search, "搜索日志", textvariable=self.query, search=True).pack(
             side="left", fill="x", expand=True, padx=(0, 8))
         for label, variable in (("区分大小写", self.case_sensitive), ("整词", self.whole_word), ("正则", self.use_regex)):
-            ttk.Checkbutton(search, text=label, variable=variable).pack(side="left", padx=(0, 6))
-        self.search_error_label = ttk.Label(self.panel, textvariable=self.search_error,
+            themed.Checkbutton(search, text=label, variable=variable).pack(side="left", padx=(0, 6))
+        self.search_error_label = themed.Label(self.panel, textvariable=self.search_error,
                                             foreground=LOG_COLORS["ERROR"], wraplength=600)
-        self.filters = filters = ttk.Frame(self.panel)
+        self.filters = filters = themed.Frame(self.panel)
         filters.pack(fill="x", pady=(0, 8))
-        ttk.Label(filters, text="日志来源").pack(side="left", padx=(0, 5))
-        mode = ttk.Combobox(filters, textvariable=self.source_mode, state="readonly", width=15,
+        themed.Label(filters, text="日志来源").pack(side="left", padx=(0, 5))
+        mode = themed.Combobox(filters, textvariable=self.source_mode, state="readonly", width=15,
                             values=(LOG_PYTHON, LOG_JSON, LOG_PYTHON_JSON, LOG_ALL))
         mode.pack(side="left", padx=(0, 10))
         mode.bind("<<ComboboxSelected>>", lambda _: self.reset())
-        ttk.Checkbutton(filters, text="仅警告和错误", variable=self.errors_only, command=self.reset).pack(side="left", padx=(0, 10))
-        ttk.Checkbutton(filters, text="暂停显示", variable=self.paused).pack(side="left")
-        ttk.Button(filters, text="清空显示", command=self.clear_display).pack(side="right")
-        ttk.Button(filters, text="复制", command=self.copy_visible).pack(side="right", padx=(0, 6))
-        footer = ttk.Label(self.panel, textvariable=self.status, wraplength=900)
+        themed.Checkbutton(filters, text="仅警告和错误", variable=self.errors_only, command=self.reset).pack(side="left", padx=(0, 10))
+        themed.Checkbutton(filters, text="暂停显示", variable=self.paused).pack(side="left")
+        themed.Button(filters, text="清空显示", command=self.clear_display).pack(side="right")
+        themed.Button(filters, text="复制", command=self.copy_visible).pack(side="right", padx=(0, 6))
+        footer = themed.Label(self.panel, textvariable=self.status, wraplength=900)
         footer.pack(side="bottom", fill="x", pady=(8, 0))
         self.build_debug_bar()
-        log_panel = ttk.Frame(self.panel)
+        log_panel = themed.Frame(self.panel)
         log_panel.pack(fill="both", expand=True)
-        scroll = ttk.Scrollbar(log_panel)
+        scroll = themed.Scrollbar(log_panel)
         scroll.pack(side="right", fill="y")
-        self.text = tk.Text(log_panel, wrap="char", background=FIELD, foreground=LOG_COLORS["INFO"],
+        self.text = GameLogText(log_panel, wrap="char", background=FIELD, foreground=LOG_COLORS["INFO"],
                             font=("Consolas", 10), relief="flat", padx=10, pady=8, state="disabled",
                             yscrollcommand=scroll.set)
         self.text.pack(fill="both", expand=True)
         scroll.configure(command=self.text.yview)
-        self.supplementary_width = int(self.text.tk.call("string", "length", "\U0001f438"))
-        for tag, color in LOG_COLORS.items():
-            self.text.tag_configure(tag, foreground=color)
-        self.text.tag_configure(MUTED_LOG_TAG, foreground="#a4a4a9")
-        self.text.tag_configure(SEARCH_MATCH_TAG, background="#e6bd61", foreground=FIELD)
-        self.text.tag_raise("sel")
         self.copy_menu = PixelMenu(self.text, resume_selection=True)
         self.copy_menu.add_command(label="复制")
         self.copy_menu.add_command(label="复制全部可见日志", command=lambda: self.copy_log(all_visible=True))
@@ -545,27 +647,17 @@ class LogTab:
             return ()
         return [match.span() for match in self.search_pattern.finditer(line)]
 
-    def add_search_indices(self, indices, row, line, spans):
-        # Windows 上的 Tk 可能将增补字符按两列计数。
-        extra_columns = (tuple(match.start() for match in SUPPLEMENTARY_CHAR.finditer(line))
-                         if self.supplementary_width == 2 else ())
-        for start, end in spans:
-            if start != end:
-                first = start + bisect_left(extra_columns, start)
-                last = end + bisect_left(extra_columns, end)
-                indices.extend((f"{row}.{first}", f"{row}.{last}"))
-
     def build_debug_bar(self):
-        commands = ttk.Frame(self.panel)
+        commands = themed.Frame(self.panel)
         commands.pack(side="bottom", fill="x", pady=(8, 0))
-        ttk.Label(commands, text="Python 2.7 测试代码").pack(anchor="w")
-        ttk.Label(commands, textvariable=self.debug_status, wraplength=640).pack(anchor="w", pady=(0, 4))
+        themed.Label(commands, text="Python 2.7 测试代码").pack(anchor="w")
+        themed.Label(commands, textvariable=self.debug_status, wraplength=640).pack(anchor="w", pady=(0, 4))
         self.code = SyntaxText(commands, language="python27", height=4, background=FIELD, foreground=INK,
                             insertbackground=INK, font=("Consolas", 10))
         self.code.pack(fill="x", pady=(0, 6))
-        execute_row = ttk.Frame(commands)
+        execute_row = themed.Frame(commands)
         execute_row.pack(fill="x", pady=(0, 4))
-        reload_row = ttk.Frame(commands)
+        reload_row = themed.Frame(commands)
         reload_row.pack(fill="x")
         actions = ((execute_row, "client", "execute", "运行客户端代码"),
                    (execute_row, "server", "execute", "运行服务端代码"),
@@ -573,11 +665,11 @@ class LogTab:
                      for action, label in (("reload", "热更 Python"), ("restart", "重载存档"),
                                            (UI_RELOAD, UI_RELOAD_LABEL), *RENDER_RELOADS.items())))
         for row, side, action, label in actions:
-            button = ttk.Button(row, text=label, state="disabled", style="GameLog.TButton",
+            button = themed.Button(row, text=label, state="disabled", style="GameLog.TButton",
                                 command=lambda s=side, a=action: self.send(s, a))
             button.pack(side="left", padx=(0, 5))
             self.debug_actions.append((side, button))
-        self.auto_button = ttk.Checkbutton(execute_row, text="自动热更", variable=self.automatic_reload,
+        self.auto_button = themed.Checkbutton(execute_row, text="自动热更", variable=self.automatic_reload,
                                            command=self.toggle_auto_reload)
         self.auto_button.pack(side="left", padx=(4, 0))
         if self.session.debug is None:
@@ -607,9 +699,9 @@ class LogTab:
             return
 
         window = CenteredDialog(self.panel.winfo_toplevel(), "加入游戏")
-        content = ttk.Frame(window, padding=14)
+        content = themed.Frame(window, padding=14)
         content.pack(fill="both", expand=True)
-        ttk.Label(content, text="选择本地存档").pack(anchor="w")
+        themed.Label(content, text="选择本地存档").pack(anchor="w")
         choices = dropdown(content, width=57, values=[
             f"{name} ({level_id})" if name != level_id else level_id for level_id, name in saves])
         choices.pack(fill="x", pady=(6, 12))
@@ -621,8 +713,8 @@ class LogTab:
                 level_id = saves[index][0]
                 window.dismiss(lambda: self.send(WORLD_SIDE, "start_local_game", level_id=level_id))
 
-        ttk.Button(content, text="加入", command=join, style="Action.TButton").pack(side="right")
-        ttk.Button(content, text="取消", command=window.dismiss).pack(side="right", padx=(0, 6))
+        themed.Button(content, text="加入", command=join, style="Action.TButton").pack(side="right")
+        themed.Button(content, text="取消", command=window.dismiss).pack(side="right", padx=(0, 6))
         window.bind("<Return>", join)
         window.bind("<Escape>", lambda _: window.dismiss())
         window.show()
@@ -757,26 +849,29 @@ class LogTab:
     def show_debug_result(self, message, level):
         if self.errors_only.get() and level == "INFO":
             return
-        search_indices = []
+        parts = [(message, level)]
         if self.search_pattern is not None:
-            first_row = int(self.text.index("end-1c").split(".")[0])
             matched = False
-            for row, line in enumerate(message.removesuffix("\n").split("\n"), first_row):
+            parts = []
+            lines = message.removesuffix("\n").split("\n")
+            for index, line in enumerate(lines):
                 spans = self.search_spans(line)
                 matched |= bool(spans)
-                if spans:
-                    self.add_search_indices(search_indices, row, line, spans)
+                ending = "\n" if index < len(lines) - 1 or message.endswith("\n") else ""
+                parts.extend(search_log_parts(((line + ending, level),), spans))
             if not matched:
                 return
-        self.text.configure(state="normal")
-        self.text.insert("end", message, level)
-        if search_indices:
-            self.text.tag_add(SEARCH_MATCH_TAG, *search_indices)
+        cursor = self.text.cursor_at_end()
+        cursor.beginEditBlock()
+        try:
+            self.text.append_parts(cursor, parts)
+        finally:
+            cursor.endEditBlock()
         self.last_log_key = None
         self.log_count = 1
         self.repeat_suffix = ""
-        self.text.configure(state="disabled")
-        self.text.see("end")
+        scrollbar = self.text.verticalScrollBar()
+        scrollbar.setValue(scrollbar.maximum())
 
     def copy_visible(self):
         self.copy_log(all_visible=not self.text.tag_ranges("sel"))
@@ -797,7 +892,7 @@ class LogTab:
     def open_copy_menu(self, event):
         clicked = self.text.index(f"@{event.x},{event.y}")
         self.copy_menu.entryconfigure(0, command=lambda: self.copy_log(clicked))
-        self.copy_menu.tk_popup(event.x_root, event.y_root)
+        self.copy_menu.popup(event.x_root, event.y_root)
         return "break"
 
     def copy_pycharm_attach(self):
@@ -813,7 +908,7 @@ class LogTab:
         if self.session.process.poll() is not None:
             return
         button = self.exit_tools_button
-        self.exit_menu.tk_popup(button.winfo_rootx(), button.winfo_rooty() + button.winfo_height())
+        self.exit_menu.popup(button.winfo_rootx(), button.winfo_rooty() + button.winfo_height())
 
     def confirm_force_exit(self):
         if self.session.process.poll() is None and messagebox.askyesno(
@@ -834,68 +929,58 @@ class LogTab:
         except OSError as error:
             self.status.set(str(error))
             return
-        self.offset = self.cleared_until
         self.replay_until = None
-        self.pending = b""
-        self.pending_lines.clear()
-        self.level = "INFO"
-        self.previous_source = False
+        self.log_cursor = LogCursor(offset=self.cleared_until)
+        self.rewind_log = False
+        self.cancel_log_read()
         self.debug_history.clear()
         self.clear_text()
 
-    def update_repeat_count(self, count):
-        if count <= 1:
-            return
-        suffix = f"  ×{count}"
+    def update_repeat_count(self, cursor, count):
+        suffix = f"  ×{count}" if count > 1 else ""
         if suffix == self.repeat_suffix:
             return
-        if self.repeat_suffix:
-            self.text.delete(f"end-{len(self.repeat_suffix) + 2}c", "end-2c")
-        self.text.insert("end-2c", suffix, MUTED_LOG_TAG)
+        cursor.movePosition(G.QTextCursor.End)
+        end = cursor.position() - 1
+        cursor.setPosition(end - len(self.repeat_suffix))
+        cursor.setPosition(end, G.QTextCursor.KeepAnchor)
+        cursor.insertText(suffix, self.text.formats[MUTED_LOG_TAG])
+        cursor.movePosition(G.QTextCursor.End)
         self.repeat_suffix = suffix
 
     def clear_text(self):
         self.last_log_key = None
         self.log_count = 1
         self.repeat_suffix = ""
-        self.text.configure(state="normal")
-        self.text.delete("1.0", "end")
-        self.text.configure(state="disabled")
+        self.text.clear()
+
+    def cancel_log_read(self):
+        if self.log_reader is not None:
+            self.log_reader.cancel()
+            self.log_reader = None
+        self.log_rows.clear()
+        self.next_log_read = 0.0
 
     def reset(self):
-        try:
-            size = self.session.path.stat().st_size
-        except FileNotFoundError:
-            size = 0
-        except OSError as error:
-            self.status.set(str(error))
-            return
-        if size < self.cleared_until:
-            self.cleared_until = 0
-        if self.paused.get():
-            if self.replay_until is None:
-                self.replay_until = self.offset
-            self.replay_until = size = min(size, self.replay_until)
-        self.offset = max(self.cleared_until, size - 750_000)
-        self.pending = b""
-        self.pending_lines.clear()
-        self.level = "INFO"
-        self.previous_source = False
+        if self.paused.get() and self.replay_until is None:
+            self.replay_until = self.log_cursor.offset
+        self.rewind_log = True
+        self.cancel_log_read()
         self.clear_text()
         for message, level in self.debug_history:
             self.show_debug_result(message, level)
         self.poll()
 
     def build_monitor(self):
-        card = tk.Frame(self.panel, bg=CARD, padx=10, pady=7)
+        card = widgets.Frame(self.panel, bg=CARD, padx=10, pady=7)
         card.pack(fill="x", pady=(0, 8))
-        tk.Label(card, text=self.session.name, bg=CARD, fg=INK, anchor="w",
+        widgets.Label(card, text=self.session.name, bg=CARD, fg=INK, anchor="w",
                  font=(FONT, 10, "bold")).pack(fill="x")
-        self.startup_label = tk.Label(card, bg=CARD, fg=INK, anchor="w")
+        self.startup_label = widgets.Label(card, bg=CARD, fg=INK, anchor="w")
         self.startup_label.pack(fill="x")
-        self.resource_label = tk.Label(card, bg=CARD, fg=MUTED, anchor="w")
+        self.resource_label = widgets.Label(card, bg=CARD, fg=MUTED, anchor="w")
         self.resource_label.pack(fill="x")
-        self.timing_label = tk.Label(card, bg=CARD, fg=MUTED, anchor="w")
+        self.timing_label = widgets.Label(card, bg=CARD, fg=MUTED, anchor="w")
         self.timing_label.pack(fill="x")
 
     def update_monitor(self, state, exit_code):
@@ -927,8 +1012,20 @@ class LogTab:
         self.resource_label.configure(text="  ·  ".join(parts))
         self.timing_label.configure(text=startup.timings() if startup is not None else "")
 
-    def poll(self):
+    def poll(self, visible=True):
+        now = monotonic()
         exit_code = self.session.process.poll()
+        if now >= self.next_status_update:
+            self.next_status_update = now + 0.2
+            if visible:
+                self.poll_status(exit_code)
+            else:
+                if self.session.startup is not None:
+                    self.session.startup.poll(self.session.path, exit_code)
+                self.poll_debug(exit_code)
+        return self.poll_output(now, exit_code) if visible else False
+
+    def poll_status(self, exit_code):
         closing = self.session.exit_state == "closing"
         exit_phase = getattr(self.session, "exit_phase", "")
         self.exit_tools_button.state(["disabled"] if exit_code is not None or (closing and exit_phase == "terminate")
@@ -948,140 +1045,79 @@ class LogTab:
         self.update_monitor(state, exit_code)
         self.poll_debug(exit_code)
         self.status.set(f"{state}  ·  {self.session.world.name}  ·  {self.session.path}")
+
+    def poll_output(self, now, exit_code):
         if not self.paused.get():
             self.replay_until = None
         elif self.replay_until is None:
-            return
-        if not self.pending_lines:
-            read_size = 65536
-            if self.replay_until is not None:
-                read_size = min(read_size, self.replay_until - self.offset)
-                if read_size <= 0:
-                    return
+            return False
+        if self.log_reader is not None and self.log_reader.done():
             try:
-                with self.session.path.open("rb") as source:
-                    source.seek(self.offset)
-                    data = source.read(read_size)
-            except FileNotFoundError:
-                return
+                cursor, rows, backlog, floor = self.log_reader.result()
             except OSError as error:
                 self.status.set(str(error))
-                return
-            self.offset += len(data)
-            lines = (self.pending + data).split(b"\n")
-            self.pending = lines.pop()
-            self.pending_lines.extend(lines)
-            if len(self.pending) >= 262144 or (exit_code is not None and not data and self.pending):
-                self.pending_lines.append(self.pending)
-                self.pending = b""
-        if not self.pending_lines:
-            return
+                self.next_log_read = now + 0.2
+            else:
+                self.log_cursor, self.cleared_until = cursor, floor
+                self.log_rows.extend(rows)
+                self.next_log_read = now if backlog else now + 0.2
+                self.rewind_log = False
+            self.log_reader = None
+        if self.log_rows:
+            self.paint_log_rows()
+        if not self.log_rows and self.log_reader is None and now >= self.next_log_read:
+            self.log_reader = LOG_WORKERS.submit(
+                load_log_chunk, self.session.path, self.log_cursor, self.cleared_until, self.replay_until,
+                self.rewind_log, exit_code is not None, LOG_MATCHERS.get(self.source_mode.get()),
+                self.errors_only.get(), self.search_pattern)
+        return bool(self.log_rows or self.log_reader)
 
-        matcher = LOG_MATCHERS.get(self.source_mode.get())
-        warnings_only = self.errors_only.get()
-        initial_count = self.log_count
-        previous_count = initial_count
-        current = None
-        args = []
-        search_indices = []
-        row = int(self.text.index("end-1c").split(".")[0]) if self.search_pattern is not None else 0
-        for _ in range(min(LOG_BATCH_LINES, len(self.pending_lines))):
-            line_bytes = self.pending_lines.popleft()
-            line = ANSI.sub("", read_log(line_bytes)).rstrip("\r")
-            header = LOG_HEADER.match(line)
-            self.level = log_level(line, self.level, header)
-            self.previous_source = matcher is None or is_python_json_log(line, self.previous_source, matcher)
-            if self.previous_source and (not warnings_only or self.level in ALERT_LEVELS):
-                spans = self.search_spans(line)
-                if self.search_pattern is not None and not spans:
-                    continue
-                match = LOG_TIMESTAMP.match(line)
-                key = match[1] + line[match.end():] if match else None
-                if key is not None and key == self.last_log_key:
-                    self.log_count += 1
-                    continue
-                if current is None:
-                    previous_count = self.log_count
+    def paint_log_rows(self):
+        scrollbar = self.text.verticalScrollBar()
+        at_end = scrollbar.value() >= scrollbar.maximum() - 2
+        cursor = self.text.cursor_at_end()
+        cursor.beginEditBlock()
+        try:
+            painted = 0
+            deadline = monotonic() + LOG_PAINT_SECONDS
+            for _ in range(min(LOG_PAINT_LINES, len(self.log_rows))):
+                if painted and (painted >= LOG_PAINT_CHARS or monotonic() >= deadline):
+                    break
+                row = self.log_rows.popleft()
+                if row.key is not None and row.key == self.last_log_key:
+                    self.log_count += row.count
                 else:
-                    suffix = f"  ×{self.log_count}" if self.log_count > 1 else ""
-                    args.extend(log_insert_args(*current, suffix))
-                current = (line, self.level, header)
-                if spans:
-                    self.add_search_indices(search_indices, row, line, spans)
-                row += 1
-                self.last_log_key = key
-                self.log_count = 1
-        if current is None and self.log_count == initial_count:
-            return bool(self.pending_lines)
-        at_end = self.text.yview()[1] >= 0.995
-        self.text.configure(state="normal")
-        if current is None:
-            self.update_repeat_count(self.log_count)
-        else:
-            self.update_repeat_count(previous_count)
-            self.repeat_suffix = f"  ×{self.log_count}" if self.log_count > 1 else ""
-            args.extend(log_insert_args(*current, self.repeat_suffix))
-            insert_log_batch(self.text, args, self.supplementary_width)
-            if search_indices:
-                self.text.tag_add(SEARCH_MATCH_TAG, *search_indices)
-        displayed = int(self.text.index("end-1c").split(".")[0])
-        if displayed > MAX_DISPLAY_LINES:
-            self.text.delete("1.0", f"{displayed - MAX_DISPLAY_LINES + 1}.0")
-        self.text.configure(state="disabled")
+                    self.text.append_parts(cursor, row.parts)
+                    self.last_log_key, self.log_count = row.key, row.count
+                    self.repeat_suffix = ""
+                if self.log_count > 1:
+                    self.update_repeat_count(cursor, self.log_count)
+                painted += row.length
+        finally:
+            cursor.endEditBlock()
         if at_end:
-            self.text.see("end")
-        return bool(self.pending_lines)
+            scrollbar.setValue(scrollbar.maximum())
 
 
 def log_notebook(parent):
-    style = ttk.Style(parent)
-    close = "GameLog.close"
-    background = "GameLog.tab"
-    if close not in style.element_names():
-        icon = tk.PhotoImage(master=parent, width=25, height=25)
-        base = pixel_icon(parent, "close_button_default", 15)
-        if base is not None:
-            icon.tk.call(str(icon), "copy", str(base), "-to", 5, 5)
-        else:
-            for step in range(9):
-                for x in (8 + step, 16 - step):
-                    icon.put(PAPER_INK, to=(x, 8 + step, x + 1, 9 + step))
-        parent._log_tab_close_image = icon
-        style.element_create(close, "image", icon)
-        skin_for(parent).element(style, background, "normal_normal",
-                                 (("selected", "normal_hover"), ("active", "desktop_button_hover")),
-                                 tile_size=(192, 48))
-    style.configure("GameLogs.TNotebook", background=BG, borderwidth=0, tabmargins=(0, 0, 0, 5))
-    style.configure("GameLogs.TNotebook.Tab", padding=(10, 5, 5, 5), font=(FONT, 10), foreground=PAPER_INK)
-    style.map("GameLogs.TNotebook.Tab", foreground=[("selected", PAPER_INK), ("active", PAPER_INK)])
-    style.layout("GameLogs.TNotebook.Tab", [
-        (background, {"sticky": "nswe", "children": [
-            ("Notebook.padding", {"sticky": "nswe", "children": [
-                ("Notebook.focus", {"side": "left", "sticky": "w", "children": [
-                    ("Notebook.label", {"side": "left", "sticky": "w"}),
-                ]}),
-                (close, {"side": "right", "sticky": ""}),
-            ]}),
-        ]}),
-    ])
-    return ttk.Notebook(parent, style="GameLogs.TNotebook")
+    notebook = themed.Notebook(parent, style="GameLogs.TNotebook")
+    notebook.setTabsClosable(True)
+    return notebook
 
 
 class GameLogPage:
     def __init__(self, panel):
         self.panel = panel
-        toolbar = ttk.Frame(panel)
+        toolbar = themed.Frame(panel)
         toolbar.pack(fill="x", pady=(0, 8))
         self.trash_icon = pixel_icon(panel, "icon_trash", 16)
-        ttk.Button(toolbar, text="清空所有日志文件", image=self.trash_icon or "", compound="left",
+        themed.Button(toolbar, text="清空所有日志文件", image=self.trash_icon or "", compound="left",
                    command=self.clear_log_files).pack(side="right")
-        self.placeholder = ttk.Label(panel, text="启动游戏测试后，此处会显示客户端日志")
+        self.placeholder = themed.Label(panel, text="启动游戏测试后，此处会显示客户端日志")
         self.placeholder.pack(anchor="w")
         self.notebook = log_notebook(panel)
         self.tabs = {}
-        self.close_pressed = None
-        self.notebook.bind("<ButtonPress-1>", self.press_close)
-        self.notebook.bind("<ButtonRelease-1>", self.release_close)
+        self.notebook.tabCloseRequested.connect(self.close_tab)
         self.panel.after(200, self.poll)
 
     def clear_log_files(self):
@@ -1123,7 +1159,7 @@ class GameLogPage:
                 tab.debug_history.clear()
             if game_cleared:
                 tab.cleared_until = 0
-                tab.offset = 0
+                tab.log_cursor = LogCursor()
                 tab.replay_until = None
             if game_cleared or debug_cleared:
                 tab.reset()
@@ -1148,39 +1184,17 @@ class GameLogPage:
         self.notebook.add(tab.panel)
         self.notebook.select(tab.panel)
 
-    def close_target(self, event):
-        if self.notebook.identify(event.x, event.y).rsplit(".", 1)[-1] != "close":
-            return None
-        index = self.notebook.index(f"@{event.x},{event.y}")
-        return self.notebook.tabs()[index]
-
-    def press_close(self, event):
-        self.close_pressed = self.close_target(event)
-        if self.close_pressed is not None:
-            return "break"
-
-    def release_close(self, event):
-        target, self.close_pressed = self.close_pressed, None
-        if target is None:
-            return
-        if target == self.close_target(event):
-            self.notebook.hide(target)
-            if not any(self.notebook.tab(name, "state") != "hidden" for name in self.tabs):
-                self.notebook.pack_forget()
-                self.placeholder.configure(text="没有打开的日志页")
-                self.placeholder.pack(anchor="w")
-        return "break"
+    def close_tab(self, index):
+        self.notebook.setTabVisible(index, False)
+        if not any(self.notebook.isTabVisible(index) for index in range(self.notebook.count())):
+            self.notebook.pack_forget()
+            self.placeholder.configure(text="没有打开的日志页")
+            self.placeholder.pack(anchor="w")
 
     def poll(self):
         active = self.notebook.select() if self.panel.winfo_ismapped() else ""
         backlog = False
         for panel, tab in self.tabs.items():
             tab.session.poll_exit()
-            if panel == active:
-                backlog = tab.poll()
-            else:
-                code = tab.session.process.poll()
-                if tab.session.startup is not None:
-                    tab.session.startup.poll(tab.session.path, code)
-                tab.poll_debug(code)
-        self.panel.after(35 if backlog else 200, self.poll)
+            backlog |= tab.poll(panel == active)
+        self.panel.after(15 if backlog else 200, self.poll)

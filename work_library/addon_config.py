@@ -1,10 +1,11 @@
 "附加包本地配置、版本和 UUID 变更"
 from datetime import datetime
 import json
-import tkinter as tk
-from tkinter import ttk
+from bedrock_ui.qt_api import ui as widgets
+from bedrock_ui.qt_api import themed
 from uuid import UUID
 
+from game_testing.bedrock_level import renamed_level
 from work_library.addon_uuid import commit_configuration, read_document, uuid_edits
 from work_library.map_pack_import import KINDS, discover_packs, display_version, linked, world_lists
 from bedrock_ui.theme import HIGHLIGHT
@@ -109,16 +110,36 @@ def save_addon_configuration(project, rename, selected, randomize):
             if data.get(key) != rename:
                 data[key] = rename
                 edits[path] = original, data
+        level = project / "level.dat"
+        category = project.parent.name.casefold()
+        map_save = category != "addon" and is_map_save(project)
+        if category != "addon" and not map_save and (category == "map" or level.exists() or linked(level)):
+            raise ValueError("地图缺少可修改的 level.dat")
+        if map_save:
+            original = level.read_bytes()
+            updated = renamed_level(original, rename)
+            if original != updated:
+                edits[level] = original, updated
+            title = project / "levelname.txt"
+            if linked(title):
+                raise ValueError("地图名称文件是链接：levelname.txt")
+            original = title.read_bytes() if title.exists() else None
+            updated = rename.encode("utf-8")
+            if original:
+                if original.startswith(b"\xef\xbb\xbf"):
+                    updated = b"\xef\xbb\xbf" + updated
+                if original.endswith(b"\r\n"):
+                    updated += b"\r\n"
+                elif original.endswith(b"\n"):
+                    updated += b"\n"
+            if original != updated:
+                edits[title] = original, updated
         if not renamed:
-            if edits or not is_map_save(project):
+            if not map_save:
                 raise ValueError("没有找到可以保存作品名称的配置文件")
-            from mod_editor.documents import Configuration, Document
-
-            record = Configuration(project / "work.mcscfg", project, project, "其他 JSON", "工程", project.name)
             metadata = {"UID": project.name, "Name": rename, "Type": 1,
                         "UpdateTime": datetime.now().strftime("%m/%d/%Y %H:%M:%S")}
-            Document(record, json.dumps(metadata, ensure_ascii=False, indent=2) + "\n").save()
-            return None
+            edits[project / "work.mcscfg"] = None, metadata
     documents = [(path, original, data) for path, (original, data) in edits.items()]
     return commit_configuration(project, documents, backup_parent=project.parent / ".ha-addon-config-backups",
                                 create_backup=not randomize)
@@ -139,8 +160,8 @@ class AddonConfigDialog(CenteredDialog):
             raise ValueError(str(error)) from error
         self.original_name = str(work.get("Name") or studio.get("EditName") or project.name)
         self.records = work.get("ImportHistoryList") or []
-        self.name = tk.StringVar(master=self, value=self.original_name)
-        self.status = tk.StringVar(master=self)
+        self.name = widgets.StringVar(master=self, value=self.original_name)
+        self.status = widgets.StringVar(master=self)
         try:
             self.packs = discover_packs(project.folder)
         except (OSError, ValueError, KeyError, TypeError) as error:
@@ -150,45 +171,45 @@ class AddonConfigDialog(CenteredDialog):
         self.minsize(575, 457)
         self.bind("<Escape>", lambda _: self.dismiss())
 
-        layout = ttk.Frame(self, padding=(20, 16, 20, 16))
+        layout = themed.Frame(self, padding=(20, 16, 20, 16))
         layout.pack(fill="both", expand=True)
-        ttk.Label(layout, text="作品名称").pack(anchor="w")
-        self.name_entry = ttk.Entry(layout, textvariable=self.name)
+        themed.Label(layout, text="作品名称").pack(anchor="w")
+        self.name_entry = themed.Entry(layout, textvariable=self.name)
         self.name_entry.pack(fill="x", pady=(3, 10))
 
-        info = ttk.Frame(layout, padding=(0, 0, 0, 10))
+        info = themed.Frame(layout, padding=(0, 0, 0, 10))
         info.pack(fill="x")
         for column, (label, value) in enumerate((
             ("作品分区", "基岩版作品"), ("作品分类", "附加包"),
             ("编辑器版本", studio.get("EditVersion") or studio.get("CreateVersion") or "未记录"),
         )):
             info.columnconfigure(column, weight=1)
-            ttk.Label(info, text=label).grid(row=0, column=column, sticky="w", pady=(0, 4))
-            display = ttk.Entry(info, width=18)
+            themed.Label(info, text=label).grid(row=0, column=column, sticky="w", pady=(0, 4))
+            display = themed.Entry(info, width=18)
             display.insert(0, value)
             display.state(("readonly",))
             display.grid(row=1, column=column, sticky="ew", padx=(0, 8) if column < 2 else (0, 0))
 
-        footer = ttk.Frame(layout)
+        footer = themed.Frame(layout)
         footer.pack(side="bottom", fill="x", pady=(8, 0))
-        ttk.Button(footer, text="确定", style="Action.TButton", command=self.save).pack(side="right")
-        ttk.Button(footer, text="取消", command=self.dismiss).pack(side="right", padx=(0, 8))
-        ttk.Button(footer, text="导入记录", command=self.open_import_records).pack(side="left")
-        self.uuid_button = ttk.Button(footer, text="随机 UUID", command=self.toggle_uuid)
+        themed.Button(footer, text="确定", style="Action.TButton", command=self.save).pack(side="right")
+        themed.Button(footer, text="取消", command=self.dismiss).pack(side="right", padx=(0, 8))
+        themed.Button(footer, text="导入记录", command=self.open_import_records).pack(side="left")
+        self.uuid_button = themed.Button(footer, text="随机 UUID", command=self.toggle_uuid)
         self.uuid_button.pack(side="left", padx=(8, 0))
 
-        ttk.Label(layout, textvariable=self.status, wraplength=580).pack(side="bottom", anchor="w", pady=(7, 0))
-        controls = ttk.Frame(layout)
+        themed.Label(layout, textvariable=self.status, wraplength=580).pack(side="bottom", anchor="w", pady=(7, 0))
+        controls = themed.Frame(layout)
         controls.pack(side="bottom", fill="x", pady=(7, 0))
-        self.all_button = ttk.Button(controls, text="全部升级", command=self.toggle_all)
+        self.all_button = themed.Button(controls, text="全部升级", command=self.toggle_all)
         self.all_button.pack(side="right")
-        ttk.Label(controls, text="点击升级列勾选待升级的包").pack(side="left")
+        themed.Label(controls, text="点击升级列勾选待升级的包").pack(side="left")
 
-        table = ttk.Frame(layout)
+        table = themed.Frame(layout)
         table.pack(fill="both", expand=True)
-        scroll = ttk.Scrollbar(table)
+        scroll = themed.Scrollbar(table)
         scroll.pack(side="right", fill="y")
-        self.tree = ttk.Treeview(table, columns=("kind", "pack", "current", "next", "upgrade"),
+        self.tree = themed.Treeview(table, columns=("kind", "pack", "current", "next", "upgrade"),
                                  show="headings", selectmode="browse", height=5, yscrollcommand=scroll.set)
         for key, heading, width in (("kind", "类型", 70), ("pack", "包目录", 211), ("current", "当前版本", 88),
                                      ("next", "升级后版本", 98), ("upgrade", "升级", 75)):
@@ -249,14 +270,14 @@ class AddonConfigDialog(CenteredDialog):
         dialog = CenteredDialog(self, "导入记录", animate=True)
         dialog.geometry("525x310")
         dialog.bind("<Escape>", lambda _: dialog.dismiss())
-        frame = ttk.Frame(dialog, padding=14)
+        frame = themed.Frame(dialog, padding=14)
         frame.pack(fill="both", expand=True)
-        footer = ttk.Frame(frame)
+        footer = themed.Frame(frame)
         footer.pack(side="bottom", fill="x", pady=(7, 0))
-        ttk.Button(footer, text="关闭", command=dialog.dismiss).pack(side="right")
-        scroll = ttk.Scrollbar(frame)
+        themed.Button(footer, text="关闭", command=dialog.dismiss).pack(side="right")
+        scroll = themed.Scrollbar(frame)
         scroll.pack(side="right", fill="y")
-        tree = ttk.Treeview(frame, columns=("name", "date"), show="headings", yscrollcommand=scroll.set)
+        tree = themed.Treeview(frame, columns=("name", "date"), show="headings", yscrollcommand=scroll.set)
         tree.heading("name", text="名称")
         tree.heading("date", text="导入时间")
         tree.column("name", width=260)

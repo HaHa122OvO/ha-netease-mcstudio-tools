@@ -4,8 +4,8 @@ import os
 from pathlib import Path
 from queue import Empty, Queue
 import threading
-import tkinter as tk
-from tkinter import ttk
+from bedrock_ui.qt_api import ui as widgets
+from bedrock_ui.qt_api import themed
 
 from bedrock_ui.theme import MUTED
 from performance.tracy import CaptureCancelled, capture_functions, find_targets, sample_fps, sample_performance
@@ -29,57 +29,57 @@ class PerformancePage:
         self.cancel = None
         self.messages = Queue()
         self.preferred_pid = None
-        self.target = tk.StringVar(panel)
-        self.seconds = tk.StringVar(panel, "10")
-        self.current = tk.StringVar(panel)
-        self.baseline = tk.StringVar(panel, NO_BASELINE)
-        self.query = tk.StringVar(panel)
-        self.status = tk.StringVar(panel, "请选择正在运行的测试游戏")
-        self.fps_status = tk.StringVar(panel)
-        self.result_status = tk.StringVar(panel)
+        self.target = widgets.StringVar(panel)
+        self.seconds = widgets.StringVar(panel, "10")
+        self.current = widgets.StringVar(panel)
+        self.baseline = widgets.StringVar(panel, NO_BASELINE)
+        self.query = widgets.StringVar(panel)
+        self.status = widgets.StringVar(panel, "请选择正在运行的测试游戏")
+        self.fps_status = widgets.StringVar(panel)
+        self.result_status = widgets.StringVar(panel)
 
-        ttk.Label(panel, text="性能监测", font=("Microsoft YaHei UI", 19, "bold")).pack(anchor="w", pady=(0, 14))
-        options = ttk.Frame(panel)
+        themed.Label(panel, text="性能监测", font=("Microsoft YaHei UI", 19, "bold")).pack(anchor="w", pady=(0, 14))
+        options = themed.Frame(panel)
         options.pack(fill="x", pady=(0, 8))
         options.columnconfigure(1, weight=1)
-        ttk.Label(options, text="测试游戏").grid(row=0, column=0, padx=(0, 8))
-        self.target_picker = ttk.Combobox(options, textvariable=self.target, state="readonly", width=36)
+        themed.Label(options, text="测试游戏").grid(row=0, column=0, padx=(0, 8))
+        self.target_picker = themed.Combobox(options, textvariable=self.target, state="readonly", width=36)
         self.target_picker.grid(row=0, column=1, sticky="ew")
         self.target_picker.bind("<<ComboboxSelected>>", lambda _event: self.update_buttons())
-        self.refresh_button = ttk.Button(options, text="刷新游戏", command=self.refresh)
+        self.refresh_button = themed.Button(options, text="刷新游戏", command=self.refresh)
         self.refresh_button.grid(row=0, column=2, padx=8)
-        ttk.Label(options, text="采样秒数").grid(row=0, column=3, padx=(4, 7))
-        self.duration = ttk.Spinbox(options, from_=1, to=60, width=5, textvariable=self.seconds)
+        themed.Label(options, text="采样秒数").grid(row=0, column=3, padx=(4, 7))
+        self.duration = themed.Spinbox(options, from_=1, to=60, width=5, textvariable=self.seconds)
         self.duration.grid(row=0, column=4)
 
-        actions = ttk.Frame(panel)
+        actions = themed.Frame(panel)
         actions.pack(fill="x", pady=(0, 4))
-        self.capture_button = ttk.Button(actions, text="采样函数耗时", style="Action.TButton",
+        self.capture_button = themed.Button(actions, text="采样函数耗时", style="Action.TButton",
                                          command=lambda: self.sample(capture_functions))
         self.capture_button.pack(side="left")
-        self.fps_button = ttk.Button(actions, text="采样 FPS", command=lambda: self.sample(sample_fps))
+        self.fps_button = themed.Button(actions, text="采样 FPS", command=lambda: self.sample(sample_fps))
         self.fps_button.pack(side="left", padx=7)
-        self.stop_button = ttk.Button(actions, text="停止采样", command=self.stop)
+        self.stop_button = themed.Button(actions, text="停止采样", command=self.stop)
         self.stop_button.pack(side="left")
-        ttk.Button(actions, text="组件许可", command=self.open_license).pack(side="right")
-        ttk.Label(panel, textvariable=self.status, wraplength=580).pack(anchor="w", pady=(3, 0))
-        ttk.Label(panel, textvariable=self.fps_status, foreground=MUTED, wraplength=580).pack(anchor="w", pady=(3, 10))
+        themed.Button(actions, text="组件许可", command=self.open_license).pack(side="right")
+        themed.Label(panel, textvariable=self.status, wraplength=580).pack(anchor="w", pady=(3, 0))
+        themed.Label(panel, textvariable=self.fps_status, foreground=MUTED, wraplength=580).pack(anchor="w", pady=(3, 10))
 
-        history = ttk.Frame(panel)
+        history = themed.Frame(panel)
         history.pack(fill="x", pady=(0, 8))
         for column in (1, 3):
             history.columnconfigure(column, weight=1)
-        ttk.Label(history, text="查看采样").grid(row=0, column=0, padx=(0, 7))
+        themed.Label(history, text="查看采样").grid(row=0, column=0, padx=(0, 7))
         self.capture_picker = self.build_picker(history, self.current, 1)
-        ttk.Label(history, text="对比基线").grid(row=0, column=2, padx=(12, 7))
+        themed.Label(history, text="对比基线").grid(row=0, column=2, padx=(12, 7))
         self.baseline_picker = self.build_picker(history, self.baseline, 3)
-        ttk.Label(history, text="筛选函数或源码").grid(row=1, column=0, sticky="w", pady=(6, 0))
-        ttk.Entry(history, textvariable=self.query).grid(row=1, column=1, columnspan=3, sticky="ew", pady=(6, 0))
+        themed.Label(history, text="筛选函数或源码").grid(row=1, column=0, sticky="w", pady=(6, 0))
+        themed.Entry(history, textvariable=self.query).grid(row=1, column=1, columnspan=3, sticky="ew", pady=(6, 0))
         self.query.trace_add("write", self.schedule_render)
 
-        table = ttk.Frame(panel)
+        table = themed.Frame(panel)
         table.pack(fill="both", expand=True)
-        self.tree = ttk.Treeview(table, columns=("name", "source", "own_ms", "total_ms", "calls", "avg", "delta"),
+        self.tree = themed.Treeview(table, columns=("name", "source", "own_ms", "total_ms", "calls", "avg", "delta"),
                                  show="headings", selectmode="browse")
         self.columns = tuple(self.tree["columns"])
         for field, title, width in (
@@ -90,19 +90,19 @@ class PerformancePage:
             self.tree.heading(field, text=title, command=lambda key=field: self.sort(key))
             self.tree.column(field, width=width, minwidth=60, stretch=field in ("name", "source"),
                              anchor="w" if field in ("name", "source") else "e")
-        scroll = ttk.Scrollbar(table, orient="vertical", command=self.tree.yview)
+        scroll = themed.Scrollbar(table, orient="vertical", command=self.tree.yview)
         scroll.pack(side="right", fill="y")
-        xscroll = ttk.Scrollbar(table, orient="horizontal", command=self.tree.xview)
+        xscroll = themed.Scrollbar(table, orient="horizontal", command=self.tree.xview)
         xscroll.pack(side="bottom", fill="x")
         self.tree.configure(yscrollcommand=scroll.set, xscrollcommand=xscroll.set)
         self.tree.pack(fill="both", expand=True)
         self.tree.bind("<Control-c>", self.copy_row)
-        ttk.Label(panel, textvariable=self.result_status, foreground=MUTED, wraplength=580).pack(anchor="w", pady=(7, 0))
+        themed.Label(panel, textvariable=self.result_status, foreground=MUTED, wraplength=580).pack(anchor="w", pady=(7, 0))
         self.render()
         self.update_buttons()
 
     def build_picker(self, parent, variable, column):
-        picker = ttk.Combobox(parent, textvariable=variable, state="readonly", width=20)
+        picker = themed.Combobox(parent, textvariable=variable, state="readonly", width=20)
         picker.grid(row=0, column=column, sticky="ew")
         picker.bind("<<ComboboxSelected>>", lambda _event: self.render())
         return picker

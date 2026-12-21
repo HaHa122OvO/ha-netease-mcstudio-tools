@@ -1,6 +1,7 @@
 "菜单按钮的基岩版点击音效。"
 from pathlib import Path
-import tkinter as tk
+from bedrock_ui.qt_api import ui as widgets
+from bedrock_ui import qt_core
 import winsound
 
 from desktop_tools.settings import read_settings, write_setting
@@ -19,7 +20,7 @@ class ClickSound:
             settings = read_settings(settings_file) if settings_file is not None else {}
         except (OSError, ValueError):
             settings = {}
-        self.enabled = tk.BooleanVar(window, value=settings.get(CLICK_SETTING) is not False)
+        self.enabled = widgets.BooleanVar(window, value=settings.get(CLICK_SETTING) is not False)
         self.bind_buttons()
 
     def save(self):
@@ -33,18 +34,7 @@ class ClickSound:
             messagebox.showerror("按钮点击音效", "无法保存设置。", parent=self.window)
 
     def bind_buttons(self):
-        play = self.window.register(self.play)
-        for kind in ("TButton", "TCheckbutton", "Button"):
-            if kind == "Button":
-                release = ('if {$::tk::Priv(buttonWindow) eq "%W" && $::tk::Priv(window) eq "%W"'
-                           ' && [%W cget -state] ne "disabled"}')
-                active = 'if {[%W cget -state] ne "disabled"}'
-            else:
-                release = "%W instate {pressed !disabled}"
-                active = "%W instate !disabled"
-            for event, condition in (("<ButtonRelease-1>", release), ("<space>", active), ("<<Invoke>>", active)):
-                native = self.window.bind_class(kind, event)
-                self.window.bind_class(kind, event, condition + " {" + play + "}\n" + native)
+        qt_core.click_sound = self.play
 
     def play(self):
         if self.enabled.get():

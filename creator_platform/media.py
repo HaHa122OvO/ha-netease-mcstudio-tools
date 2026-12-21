@@ -1,4 +1,4 @@
-"后台解码平台图片，主线程只更新 Tk 画布。"
+"后台解码平台图片，主线程只更新 Qt 画布。"
 from functools import lru_cache
 from io import BytesIO
 import json

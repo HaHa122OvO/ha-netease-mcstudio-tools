@@ -1,14 +1,13 @@
 # -*- coding: utf-8 -*-
 "哈哈开发菜单的 Windows 界面"
-import json
 import os
 import secrets
 from pathlib import Path
 import queue
 import sys
 import threading
-import tkinter as tk
-from tkinter import ttk
+from bedrock_ui.qt_api import ui as widgets
+from bedrock_ui.qt_api import themed
 
 from bedrock_ui.skin import icon_tooltip, texture_frame
 from bedrock_ui.motion import PageTransition
@@ -19,8 +18,10 @@ from desktop_tools.developer_tools import DeveloperTools, ICON, TITLE
 from bedrock_ui.widgets import button as menu_button, toggle
 from bedrock_ui.theme import BG, CARD, EDGE, INK, PAPER, PAPER_INK, SIDEBAR, block_mark, configure_theme
 from work_library.export_source import legacy_parser
-from work_library.library import DEFAULT_DOWNLOAD, STATE, ProjectLibrary, preview_export, read_json
-from desktop_tools.local_mcp import LocalMcp
+from work_library.library import DEFAULT_DOWNLOAD, STATE, ProjectLibrary, preview_export, read_json, scan_projects
+from work_library.project_commands import LIBRARY_CHANGES, PROJECT_TOOLS, run_project_command
+from desktop_tools.local_mcp import LocalMcp, PORT
+from desktop_tools.mcp_config import McpConfigDialog, save_mcp_settings
 from game_testing.log import GameLogPage, game_session_info
 from game_testing.overlay import GameOverlay
 from performance.commands import PerformanceCommands
@@ -38,16 +39,21 @@ class CleanerWindow:
         self.closing = False
         self.game_sessions = {}
         self.mcp_results = queue.Queue()
+        self.mcp_library_changed = threading.Event()
+        self.mcp_dialog = None
         self.mcp_settings = STATE.with_name("mcp.json")
         settings = read_json(self.mcp_settings) if start_mcp else {}
         self.mcp_token = settings.get("token") or secrets.token_urlsafe(24)
         if not isinstance(self.mcp_token, str) or not self.mcp_token.isascii():
             self.mcp_token = secrets.token_urlsafe(24)
-        self.mcp_enabled = tk.BooleanVar(value=bool(start_mcp and settings.get("enabled", True)))
-        self.mcp_status = tk.StringVar(value="MCP 已关闭")
+        port = settings.get("port", PORT)
+        self.mcp_port = port if type(port) is int and 1 <= port <= 65535 else PORT
+        self.mcp_enabled = widgets.BooleanVar(value=bool(start_mcp and settings.get("enabled", True)))
+        self.mcp_status = widgets.StringVar(value="MCP 已关闭")
+        self.mcp_connections = widgets.StringVar(value="MCP 连接 0")
         self.results = queue.Queue()
         self.busy = False
-        self.status = tk.StringVar(value="请选择要清理的模组 ZIP")
+        self.status = widgets.StringVar(value="请选择要清理的模组 ZIP")
         window.title(TITLE)
         window.iconbitmap(str(ICON))
         window.geometry("1180x760")
@@ -58,19 +64,19 @@ class CleanerWindow:
         self.mod_editor = None
         self.project_editors = {}
         self.editor_project = None
-        self.shell = shell = tk.Frame(window, bg=PAPER, padx=7, pady=7)
+        self.shell = shell = widgets.Frame(window, bg=PAPER, padx=7, pady=7)
         shell.pack(fill="both", expand=True)
         texture_frame(shell, "background_panel")
-        header = tk.Frame(shell, bg=PAPER, padx=14, pady=5)
+        header = widgets.Frame(shell, bg=PAPER, padx=14, pady=5)
         header.pack(fill="x", pady=(0, 3))
         self.block_mark = block_mark(header)
-        tk.Label(header, text=TITLE, image=self.block_mark or "", compound="left", padx=5,
+        widgets.Label(header, text=TITLE, image=self.block_mark or "", compound="left", padx=5,
                  bg=PAPER, fg=PAPER_INK, font=("Microsoft YaHei UI", 13, "bold")).pack(side="left")
-        self.page_title = tk.Label(header, bg=PAPER, fg=PAPER_INK, font=("Microsoft YaHei UI", 11))
+        self.page_title = widgets.Label(header, bg=PAPER, fg=PAPER_INK, font=("Microsoft YaHei UI", 11))
         self.page_title.pack(side="right")
-        self.workspace = workspace = tk.Frame(shell, bg=BG, highlightbackground=EDGE, highlightthickness=2)
+        self.workspace = workspace = widgets.Frame(shell, bg=BG, highlightbackground=EDGE, highlightthickness=2)
         workspace.pack(fill="both", expand=True)
-        sidebar = tk.Frame(workspace, bg=SIDEBAR, width=176, padx=9, pady=12)
+        sidebar = widgets.Frame(workspace, bg=SIDEBAR, width=176, padx=9, pady=12)
         sidebar.pack(side="left", fill="y")
         sidebar.pack_propagate(False)
         self.navigation = {}
@@ -89,16 +95,16 @@ class CleanerWindow:
                                 style="Nav.TButton", icon="storageIconColor")
         resources.pack(fill="x", pady=(12, 0))
         icon_tooltip(resources, "打开本机的原版 JSON UI 贴图目录")
-        tk.Frame(workspace, bg=EDGE, width=2).pack(side="left", fill="y")
-        self.content = tk.Frame(workspace, bg=BG)
+        widgets.Frame(workspace, bg=EDGE, width=2).pack(side="left", fill="y")
+        self.content = widgets.Frame(workspace, bg=BG)
         self.content.pack(side="left", fill="both", expand=True)
         self.page_transition = PageTransition(self.content)
-        library = tk.Frame(self.content, bg=BG)
-        panel = ttk.Frame(self.content, padding=22)
-        logs = ttk.Frame(self.content, padding=18)
-        python_panel = ttk.Frame(self.content, padding=18)
-        performance = ttk.Frame(self.content, padding=18)
-        creator_portal = ttk.Frame(self.content, padding=18)
+        library = widgets.Frame(self.content, bg=BG)
+        panel = themed.Frame(self.content, padding=22)
+        logs = themed.Frame(self.content, padding=18)
+        python_panel = themed.Frame(self.content, padding=18)
+        performance = themed.Frame(self.content, padding=18)
+        creator_portal = themed.Frame(self.content, padding=18)
         self.creator_portal = None
         self.pages = {"library": library, "creator_portal": creator_portal, "tools": panel, "logs": logs, "python": python_panel,
                       "performance": performance}
@@ -109,26 +115,29 @@ class CleanerWindow:
                                         self.show_overlay_logs, settings_file)
         self.python_test = PythonTestPage(python_panel)
         self.library = ProjectLibrary(self, library, scan=scan_library)
-        ttk.Label(panel, text="开发工具", font=("Microsoft YaHei UI", 19, "bold")).pack(anchor="w", pady=(0, 12))
+        themed.Label(panel, text="开发工具", font=("Microsoft YaHei UI", 19, "bold")).pack(anchor="w", pady=(0, 12))
         self.tools = DeveloperTools(self, panel)
-        mcp_row = ttk.Frame(panel)
+        mcp_row = themed.Frame(panel)
         mcp_row.pack(fill="x", pady=(0, 8))
         toggle(mcp_row, "启用本机 MCP", self.mcp_enabled,
                         command=self.toggle_mcp).pack(side="left")
-        ttk.Label(mcp_row, textvariable=self.mcp_status).pack(side="left", padx=8)
+        themed.Label(mcp_row, textvariable=self.mcp_status).pack(side="left", padx=8)
+        count_label = themed.Label(mcp_row, textvariable=self.mcp_connections)
+        count_label.pack(side="left", padx=(0, 8))
+        icon_tooltip(count_label, "已初始化的会话 · 断开后移除，空闲 15 分钟后过期")
         toggle(mcp_row, "按钮点击音效", self.click_sound.enabled, command=self.click_sound.save).pack(side="left", padx=(14, 0))
-        ttk.Button(mcp_row, text="复制 MCP 连接配置", command=self.copy_mcp).pack(side="right")
-        log_frame = ttk.Frame(panel)
+        themed.Button(mcp_row, text="MCP 连接配置…", command=self.copy_mcp).pack(side="right")
+        log_frame = themed.Frame(panel)
         log_frame.pack(fill="both", expand=True)
-        scrollbar = ttk.Scrollbar(log_frame)
+        scrollbar = themed.Scrollbar(log_frame)
         scrollbar.pack(side="right", fill="y")
-        self.log = tk.Text(log_frame, wrap="char", font=("Microsoft YaHei UI", 10),
+        self.log = widgets.Text(log_frame, wrap="char", font=("Microsoft YaHei UI", 10),
                            background=CARD, foreground=INK, highlightthickness=0,
                            relief="solid", borderwidth=1, padx=9, pady=7, state="disabled",
                            yscrollcommand=scrollbar.set)
         self.log.pack(side="left", fill="both", expand=True)
         scrollbar.configure(command=self.log.yview)
-        ttk.Label(panel, textvariable=self.status).pack(anchor="w", pady=(8, 0))
+        themed.Label(panel, textvariable=self.status).pack(anchor="w", pady=(8, 0))
         self.show_page("library")
         if self.mcp_enabled.get():
             self.toggle_mcp()
@@ -150,9 +159,7 @@ class CleanerWindow:
     def toggle_mcp(self):
         if self.mcp_enabled.get():
             try:
-                self.mcp = LocalMcp(lambda: tuple(self.library.projects), preview_export, self.mcp_launch_test,
-                                    self.list_game_tests, self.mcp_game_test_action, access_token=self.mcp_token,
-                                    performance_action=self.performance_commands.call)
+                self.mcp = self.new_mcp(self.mcp_port, self.mcp_token)
             except OSError as error:
                 self.mcp_enabled.set(False)
                 self.mcp_status.set(f"MCP 无法启动（{error}）")
@@ -163,21 +170,71 @@ class CleanerWindow:
                 self.mcp.close()
                 self.mcp = None
             self.mcp_status.set("MCP 已关闭")
+            self.mcp_connections.set("MCP 连接 0")
         try:
-            self.mcp_settings.parent.mkdir(parents=True, exist_ok=True)
-            self.mcp_settings.write_text(json.dumps({"enabled": self.mcp_enabled.get(), "token": self.mcp_token}),
-                                         encoding="utf-8")
+            save_mcp_settings(self.mcp_settings, self.mcp_enabled.get(), self.mcp_port, self.mcp_token)
         except OSError:
             self.mcp_status.set(self.mcp_status.get() + "（设置未保存）")
 
     def copy_mcp(self):
-        if self.mcp is None:
-            messagebox.showinfo("本机 MCP", "请先开启 MCP", parent=self.window)
+        if self.mcp_dialog is not None and self.mcp_dialog.winfo_exists():
+            self.mcp_dialog.focus_dialog()
             return
-        config = {"mcpServers": {"ha-developer-menu": {"url": self.mcp.url,
-                  "headers": {"Authorization": "Bearer " + self.mcp.token}}}}
-        self.window.clipboard_clear()
-        self.window.clipboard_append(json.dumps(config, indent=2))
+        self.mcp_dialog = McpConfigDialog(self)
+
+    def new_mcp(self, port, token):
+        return LocalMcp(lambda: tuple(self.library.projects), preview_export, self.mcp_launch_test,
+                        self.list_game_tests, self.mcp_game_test_action, port=port, access_token=token,
+                        performance_action=self.performance_commands.call, project_action=self.mcp_project_action)
+
+    def apply_mcp_settings(self, port, token):
+        current = self.mcp
+        replacement = None
+        if current is not None and port != self.mcp_port:
+            try:
+                replacement = self.new_mcp(port, token)
+            except OSError as error:
+                raise ValueError(f"无法监听端口 {port}：{error}") from error
+        try:
+            save_mcp_settings(self.mcp_settings, self.mcp_enabled.get(), port, token)
+        except OSError:
+            if replacement is not None:
+                replacement.close()
+            raise
+        self.mcp_port, self.mcp_token = port, token
+        if replacement is not None:
+            self.mcp = replacement
+            current.close()
+            self.mcp_status.set(replacement.url)
+        elif current is not None:
+            current.update_token(token)
+
+    def mcp_project_action(self, name, args):
+        schema = next(tool["inputSchema"] for tool in PROJECT_TOOLS if tool["name"] == name)
+        fields = schema["properties"]
+        if invalid := (args.keys() - fields.keys()) | (set(schema["required"]) - args.keys()):
+            raise ValueError(f"多余或缺失的参数：{', '.join(sorted(invalid))}")
+        for key, schema in fields.items():
+            expected = {"string": str, "boolean": bool, "integer": int, "array": list}.get(schema.get("type"))
+            if key in args and expected is not None and type(args[key]) is not expected:
+                raise ValueError(f"参数 {key} 类型不正确")
+        if name == "generate_uuid":
+            return run_project_command(None, (), name, args)
+        if not self.mcp_launch_lock.acquire(blocking=False):
+            raise ValueError("请等待当前作品或测试操作完成")
+        try:
+            library = self.library
+            location = library.location
+            if self.closing or location is None or library.scanning or library.pending_project is not None or library.exporting:
+                raise ValueError("请等待作品库加载或文件操作完成")
+            if name == "delete_project" and self.editor_project and self.editor_project.folder.name == args.get("id"):
+                raise ValueError("请先关闭此作品的编辑界面")
+            result = run_project_command(location.cpp, scan_projects(location.cpp), name, args)
+            if name in LIBRARY_CHANGES:
+                self.mcp_library_changed.set()
+            return result
+        finally:
+            self.mcp_launch_lock.release()
 
     def close(self):
         importer = self.library.import_window
@@ -263,6 +320,13 @@ class CleanerWindow:
         return run_game_test_action(session, name, args, closing=self.closing)
 
     def poll_game_tests(self):
+        count = self.mcp.connection_count() if self.mcp is not None else 0
+        text = f"MCP 连接 {count}"
+        if text != self.mcp_connections.get():
+            self.mcp_connections.set(text)
+        if self.mcp_library_changed.is_set() and not self.library.scanning and self.library.pending_project is None:
+            self.mcp_library_changed.clear()
+            self.library.refresh()
         try:
             session = self.mcp_results.get_nowait()
         except queue.Empty:
@@ -270,7 +334,6 @@ class CleanerWindow:
         else:
             self.show_game_log(session)
         self.window.after(150, self.poll_game_tests)
-        self.tools.poll_tray()
 
     def show_game_log(self, session):
         self.game_sessions[session.world.name] = session
@@ -286,11 +349,17 @@ class CleanerWindow:
         self.window.focus_force()
 
     def open_mod_editor(self, project):
+        was_open = self.editor_project is not None and self.editor_project.folder == project.folder
         if self.editor_project is not None and self.editor_project.folder != project.folder:
             if not self.close_mod_editor():
                 return
         self.editor_project = project
         self.switch_project_editor("mod")
+        if not was_open:
+            try:
+                self.library.mark_project_editing(project)
+            except (OSError, ValueError) as error:
+                self.mod_editor.status.set(f"无法更新作品修改时间 · {error}")
 
     def switch_project_editor(self, mode):
         if mode in self.project_editors and self.mod_editor is self.project_editors[mode]:
@@ -334,6 +403,8 @@ class CleanerWindow:
         self.mod_editor = self.editor_project = None
         self.workspace.pack(fill="both", expand=True)
         self.page_title.configure(text=self.page_titles[self.visible_page])
+        if self.visible_page == "library":
+            self.library.draw()
         return True
 
     def show_page(self, selected):
@@ -397,7 +468,7 @@ def main():
     if args == ["--smoke-test"]:
         parser = legacy_parser()
         assert "print(1)" in str(parser.refactor_string("print 1\n", "<smoke-test>"))
-        window = tk.Tk()
+        window = widgets.Root()
         window.withdraw()
         ui = CleanerWindow(window, start_mcp=False, scan_library=False)
         assert ui.library.window is window
@@ -409,7 +480,7 @@ def main():
         window.update_idletasks()
         window.destroy()
         return
-    window = tk.Tk()
+    window = widgets.Root()
     ui = CleanerWindow(window, settings_file=STATE.with_name("settings.json"))
     ui.tools.start_tray()
     window.mainloop()

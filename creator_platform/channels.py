@@ -1,6 +1,6 @@
 "站内消息、评论与平台结果的本地展示。"
-import tkinter as tk
-from tkinter import font, ttk
+from bedrock_ui.qt_api import ui as widgets
+from bedrock_ui.qt_api import font, themed
 import webbrowser
 
 from creator_platform.layout import (PageTree, BACKGROUND, CYAN, GREEN, LINE, MUTED, SURFACE, SURFACE_ALT, TEXT,
@@ -11,6 +11,7 @@ from bedrock_ui.navigation import PageNavigation, SearchField
 from creator_platform.media import ImagePreview, image_url
 from bedrock_ui.skin import skin_for
 from bedrock_ui.text_menu import bind_label_copy
+from bedrock_ui.theme import FONT
 
 
 FIELDS = {
@@ -83,14 +84,14 @@ def read_panel(parent, title, *, size=(730, 515)):
     height = min(size[1], max(310, root.winfo_height() - 40)) if root.winfo_height() > 100 else size[1]
     dialog.geometry(f"{width}x{height}")
     dialog.bind("<Escape>", lambda _: dialog.dismiss())
-    base = tk.Frame(dialog, bg=BACKGROUND, padx=14, pady=12)
+    base = widgets.Frame(dialog, bg=BACKGROUND, padx=14, pady=12)
     base.pack(fill="both", expand=True)
     return dialog, base
 
 
 def detail_dialog(parent, title, meta, body, *, rich=False, cover=None, gallery=()):
     dialog, panel = read_panel(parent, title)
-    heading_row = tk.Frame(panel, bg=BACKGROUND)
+    heading_row = widgets.Frame(panel, bg=BACKGROUND)
     heading_row.pack(fill="x", pady=(2, 9))
     if cover := image_url(cover):
         preview = ImagePreview(heading_row, width=58, height=58, bg=SURFACE, color=MUTED, fallback="封面")
@@ -98,21 +99,21 @@ def detail_dialog(parent, title, meta, body, *, rich=False, cover=None, gallery=
         preview.show(cover)
     label(heading_row, title, size=18, bold=True, wraplength=570).pack(side="left", fill="x", expand=True)
     for key, value in meta:
-        row = tk.Frame(panel, bg=SURFACE, padx=10, pady=5)
+        row = widgets.Frame(panel, bg=SURFACE, padx=10, pady=5)
         row.pack(fill="x", pady=(0, 2))
         label(row, key, color=CYAN, width=11).pack(side="left")
         value_label = label(row, value or "—", wraplength=450)
         value_label.pack(side="left", fill="x", expand=True)
         bind_label_copy(value_label)
-    box = tk.Frame(panel, bg=SURFACE)
+    box = widgets.Frame(panel, bg=SURFACE)
     box.pack(fill="both", expand=True, pady=(10, 5))
     if rich:
         from creator_platform.rich_text import RichDescription
         RichDescription(box, body or "暂无正文", read_only=True, gallery=gallery).pack(fill="both", expand=True)
     else:
-        scrollbar = ttk.Scrollbar(box)
+        scrollbar = themed.Scrollbar(box)
         scrollbar.pack(side="right", fill="y")
-        text = tk.Text(box, wrap="word", bg=SURFACE, fg=TEXT, highlightthickness=0,
+        text = widgets.Text(box, wrap="word", bg=SURFACE, fg=TEXT, highlightthickness=0,
                        font=("Microsoft YaHei UI", 10), padx=10, pady=8, yscrollcommand=scrollbar.set)
         text.pack(fill="both", expand=True)
         scrollbar.configure(command=text.yview)
@@ -160,7 +161,7 @@ def show_result(parent, title, data):
             if description:
                 label(container, description, wraplength=510).pack(fill="x", padx=10, pady=7)
             return bool(description)
-        card = tk.Frame(container, bg=SURFACE, padx=12, pady=8)
+        card = widgets.Frame(container, bg=SURFACE, padx=12, pady=8)
         filled = False
         for key, item in value.items():
             if key not in FIELDS:
@@ -173,7 +174,7 @@ def show_result(parent, title, data):
                 label(card, FIELDS[key], size=9, color=CYAN, bold=True).pack(fill="x")
                 label(card, description, wraplength=510).pack(fill="x", pady=(2, 7))
             else:
-                row = tk.Frame(card, bg=SURFACE)
+                row = widgets.Frame(card, bg=SURFACE)
                 row.pack(fill="x", pady=2)
                 label(row, FIELDS[key], color=MUTED, width=14).pack(side="left")
                 label(row, description, wraplength=380).pack(side="left", fill="x", expand=True)
@@ -183,7 +184,7 @@ def show_result(parent, title, data):
             card.destroy()
         for key, item in value.items():
             if isinstance(item, (dict, list)) and item and key in GROUPS:
-                group = tk.Frame(container, bg=BACKGROUND)
+                group = widgets.Frame(container, bg=BACKGROUND)
                 label(group, GROUPS[key], size=11, bold=True, color=GREEN).pack(fill="x", pady=(4, 4))
                 if render(group, item, depth + 1):
                     group.pack(fill="x")
@@ -199,14 +200,14 @@ def show_result(parent, title, data):
     dialog.show()
 
 
-def records_table(parent, columns, *, height=12):
+def records_table(parent, columns, *, height=12, show="headings"):
     panel = ScrollList(parent, columns, height=height, bg=SURFACE, border=LINE,
-                       alternate=SURFACE_ALT, style="Portal.Treeview")
+                       alternate=SURFACE_ALT, style="Portal.Treeview", show=show)
     panel.pack(fill="both", expand=True)
     return panel.table
 
 
-class ReaderPane(tk.Frame):
+class ReaderPane(widgets.Frame):
     def __init__(self, parent, empty):
         super().__init__(parent, bg=SURFACE, padx=14, pady=12)
         self.heading = label(self, empty, size=15, bold=True)
@@ -215,7 +216,7 @@ class ReaderPane(tk.Frame):
         self.meta.pack(fill="x", pady=(0, 9))
         bind_label_copy(self.heading)
         bind_label_copy(self.meta)
-        self.content = tk.Frame(self, bg=SURFACE)
+        self.content = widgets.Frame(self, bg=SURFACE)
         self.content.pack(fill="both", expand=True)
 
     def show(self, title, meta="", body="", *, html=False):
@@ -229,9 +230,9 @@ class ReaderPane(tk.Frame):
             from creator_platform.rich_text import RichDescription
             RichDescription(self.content, body, read_only=True).pack(fill="both", expand=True)
         else:
-            content = tk.Text(self.content, bg=SURFACE, fg=TEXT, wrap="word", relief="flat",
+            content = widgets.Text(self.content, bg=SURFACE, fg=TEXT, wrap="word", relief="flat",
                               font=("Microsoft YaHei UI", 11), padx=6, pady=5)
-            scroll = ttk.Scrollbar(self.content, command=content.yview)
+            scroll = themed.Scrollbar(self.content, command=content.yview)
             scroll.pack(side="right", fill="y")
             content.pack(side="left", fill="both", expand=True)
             content.configure(yscrollcommand=scroll.set)
@@ -239,19 +240,19 @@ class ReaderPane(tk.Frame):
             content.configure(state="disabled")
 
 
-def split_reader(parent, columns, empty):
-    split = tk.PanedWindow(parent, orient="horizontal", bg=BACKGROUND, bd=0,
+def split_reader(parent, columns, empty, *, show="headings"):
+    split = widgets.PanedWindow(parent, orient="horizontal", bg=BACKGROUND, bd=0,
                            sashwidth=7, sashrelief="flat")
     split.pack(fill="both", expand=True)
-    listing = tk.Frame(split, bg=SURFACE)
-    table = records_table(listing, columns)
+    listing = widgets.Frame(split, bg=SURFACE)
+    table = records_table(listing, columns, show=show)
     reader = ReaderPane(split, empty)
-    split.add(listing, minsize=240, width=490)
+    split.add(listing, minsize=320, width=450, stretch="never")
     split.add(reader, minsize=260, stretch="always")
     return table, reader
 
 
-class MailPage(tk.Frame):
+class MailPage(widgets.Frame):
     types = {"全部": "all", "未读": "all", "问题反馈": "issue_feedback", "公告": "system_notice",
              "审核通知": "review_notice", "重要通知": "important_notice", "收益通知": "income_notice",
              "其他通知": "notify"}
@@ -272,7 +273,7 @@ class MailPage(tk.Frame):
         self.focused_id = ""
         self.unread_dirty = False
         heading(self, "站内邮件", "选择左侧邮件，在右侧阅读正文")
-        toolbar = tk.Frame(self, bg=BACKGROUND)
+        toolbar = widgets.Frame(self, bg=BACKGROUND)
         toolbar.pack(fill="x", pady=(0, 9))
         self.tabs = {}
         for title in self.types:
@@ -280,7 +281,7 @@ class MailPage(tk.Frame):
                              primary=title == self.kind, quiet=title != self.kind)
             control.pack(side="left", padx=(0, 3))
             self.tabs[title] = control
-        querybar = tk.Frame(self, bg=BACKGROUND)
+        querybar = widgets.Frame(self, bg=BACKGROUND)
         querybar.pack(fill="x", pady=(0, 9))
         search = SearchField(querybar, "搜索邮件主题", on_search=self.search, style="Portal.TEntry")
         search.pack(side="left", fill="x", expand=True, padx=(0, 7))
@@ -293,14 +294,13 @@ class MailPage(tk.Frame):
         self.read_all_button.pack(side="right", padx=(0, 5))
 
         self.table, self.reader = split_reader(self, (("状态", 62), ("发送时间", 139), ("邮件主题", 210)),
-                                               "请从左侧选择一封邮件")
-        self.table.configure(show=("tree", "headings"))
+                                               "请从左侧选择一封邮件", show=("tree", "headings"))
         self.table.column("#0", width=52, minwidth=52, stretch=False, anchor="center")
         self.table.heading("#0", text="勾选", command=self.toggle_loaded_read)
         skin = skin_for(self.table)
         self.mail_check_images = (skin.image("checkbox_space", 2), skin.image("checkbox_check", 2))
         self.table.bind("<Button-1>", self.check_clicked)
-        self.subject_font = font.Font(root=self, font=ttk.Style(self).lookup("Portal.Treeview", "font"))
+        self.subject_font = font.Font(root=self, font=(FONT, 10))
         self.subject_job = None
         self.table.bind("<Configure>", self.queue_subject_layout, add="+")
         self.table.bind("<ButtonRelease-1>", self.queue_subject_layout, add="+")
@@ -308,9 +308,9 @@ class MailPage(tk.Frame):
         self.table.bind("<Return>", lambda _: self.open_selected(retry=True))
         self.table.bind("<Double-1>", lambda _: self.open_selected(retry=True))
         scrollbar = next(child for child in self.table.master.winfo_children()
-                         if isinstance(child, ttk.Scrollbar))
+                         if isinstance(child, themed.Scrollbar))
         self.table.configure(yscrollcommand=lambda first, end: self.on_scroll(scrollbar, first, end))
-        footer = tk.Frame(self, bg=BACKGROUND)
+        footer = widgets.Frame(self, bg=BACKGROUND)
         footer.pack(fill="x", pady=(8, 0))
         self.count = label(footer, "登录后查看邮件", color=MUTED)
         self.count.pack(side="left")
@@ -557,7 +557,7 @@ class MailPage(tk.Frame):
             self.update_controls()
 
 
-class FeedbackPage(tk.Frame):
+class FeedbackPage(widgets.Frame):
     modes = {"玩家反馈": "feedback", "评论管理": "comment", "审核意见": ""}
 
     def __init__(self, parent, submit, player_request, signed_in, platforms, open_review_mail, on_layout):
@@ -569,7 +569,7 @@ class FeedbackPage(tk.Frame):
         self.rows = {}
         bar = heading(self, "反馈与评论")
         button(bar, "全站审核通知", open_review_mail, quiet=True).pack(side="right")
-        tabs = tk.Frame(self, bg=BACKGROUND)
+        tabs = widgets.Frame(self, bg=BACKGROUND)
         tabs.pack(fill="x", pady=(0, 10))
         self.tabs = {}
         for mode in self.modes:
@@ -578,9 +578,9 @@ class FeedbackPage(tk.Frame):
             tab.pack(side="left", padx=(0, 6))
             self.tabs[mode] = tab
 
-        filters = tk.Frame(self, bg=SURFACE, padx=10, pady=8)
+        filters = widgets.Frame(self, bg=SURFACE, padx=10, pady=8)
         filters.pack(fill="x", pady=(0, 9))
-        self.platform = ttk.Combobox(filters, values=tuple(platforms), width=13, state="readonly",
+        self.platform = themed.Combobox(filters, values=tuple(platforms), width=13, state="readonly",
                                      style="Portal.TCombobox")
         self.platform.current(0)
         self.search_field = SearchField(filters, "作品名称 / 编号", bg=SURFACE, on_search=self.search, style="Portal.TEntry")
@@ -588,13 +588,13 @@ class FeedbackPage(tk.Frame):
         self.query = self.search_field.entry
         button(filters, "搜索", self.search, primary=True).pack(side="left")
         button(filters, "清空搜索", self.reset_search, quiet=True).pack(side="left", padx=5)
-        self.order = ttk.Combobox(filters, values=("最新优先", "最早优先"), width=10,
+        self.order = themed.Combobox(filters, values=("最新优先", "最早优先"), width=10,
                                   state="readonly", style="Portal.TCombobox")
         self.order.current(0)
         self.order.pack(side="left")
         self.order.bind("<<ComboboxSelected>>", lambda _: self.request(1))
 
-        footer = tk.Frame(self, bg=BACKGROUND)
+        footer = widgets.Frame(self, bg=BACKGROUND)
         footer.pack(side="bottom", fill="x", pady=(9, 0))
         self.info = label(footer, color=MUTED)
         self.info.pack(side="left", fill="x", expand=True)
@@ -602,7 +602,7 @@ class FeedbackPage(tk.Frame):
         self.details.pack(side="left", padx=(4, 5))
         self.reply = button(footer, "回复", self.open_reply, primary=True)
         self.reply.pack(side="left", padx=(0, 12))
-        self.page_text = tk.StringVar(footer)
+        self.page_text = widgets.StringVar(footer)
         self.navigation = PageNavigation(footer, lambda step: self.request(self.page + step),
                                          style="PortalQuiet.TButton", position=self.page_text)
         self.navigation.pack(side="left")
@@ -835,12 +835,12 @@ class FeedbackPage(tk.Frame):
     def show_record(self, row, title, *, focus_reply=False):
         kind = self.modes[self.mode]
         dialog, panel = read_panel(self, title, size=(810, 615))
-        footer = tk.Frame(panel, bg=SURFACE)
+        footer = widgets.Frame(panel, bg=SURFACE)
         footer.pack(side="bottom", fill="x", pady=(8, 0))
         button(footer, "关闭", dialog.dismiss, quiet=True).pack(side="right")
         box = self.reply_composer(panel, footer, dialog, row, kind) if kind and row["can_reply"] else None
         if row["images"]:
-            images = tk.Frame(panel, bg=SURFACE)
+            images = widgets.Frame(panel, bg=SURFACE)
             images.pack(side="bottom", fill="x", pady=(6, 0))
             for index, url in enumerate(row["images"], 1):
                 button(images, f"查看图片 {index}", lambda link=url: webbrowser.open_new_tab(link), quiet=True).pack(
@@ -849,7 +849,7 @@ class FeedbackPage(tk.Frame):
         reader = ReaderPane(panel, "")
         if kind == "comment":
             fields = (("玩家 UID", row.get("uid")), ("评分", row.get("rating")), ("点赞", row.get("likes")))
-            stats = tk.Frame(reader, bg=SURFACE)
+            stats = widgets.Frame(reader, bg=SURFACE)
             stats.pack(before=reader.content, fill="x", pady=(0, 9))
             for caption, value in fields:
                 if value:
@@ -868,10 +868,10 @@ class FeedbackPage(tk.Frame):
 
     def reply_composer(self, parent, footer, dialog, row, kind):
         limit = 100 if kind == "comment" else 500
-        composer = tk.Frame(parent, bg=SURFACE, padx=10, pady=8)
+        composer = widgets.Frame(parent, bg=SURFACE, padx=10, pady=8)
         composer.pack(side="bottom", fill="x", pady=(6, 0))
         label(composer, "回复评论" if kind == "comment" else "回复玩家反馈", bold=True).pack(fill="x", pady=(0, 4))
-        box = tk.Text(composer, height=4, bg=SURFACE_ALT, fg=TEXT, insertbackground=TEXT, wrap="word",
+        box = widgets.Text(composer, height=4, bg=SURFACE_ALT, fg=TEXT, insertbackground=TEXT, wrap="word",
                       highlightthickness=1, highlightbackground=LINE, padx=8, pady=5,
                       font=("Microsoft YaHei UI", 10))
         box.pack(fill="x")

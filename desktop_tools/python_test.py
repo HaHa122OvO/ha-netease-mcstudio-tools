@@ -10,8 +10,8 @@ import sys
 from tempfile import TemporaryDirectory
 from threading import Thread
 from time import monotonic, sleep
-import tkinter as tk
-from tkinter import ttk
+from bedrock_ui.qt_api import ui as widgets
+from bedrock_ui.qt_api import themed
 import traceback
 
 import pywintypes
@@ -58,7 +58,7 @@ def start_python_process(script):
                             env={**os.environ, "PYTHONIOENCODING": "utf-8"})
 
 
-def collect_python_output(script, timeout):
+def collect_python_output(script, timeout, capture_output=False):
     process = start_python_process(script)
     output = bytearray()
     truncated = timed_out = False
@@ -92,16 +92,21 @@ def collect_python_output(script, timeout):
         exit_code = process.wait()
     if truncated:
         output = output.lstrip(bytes(range(128, 192)))
-    return {"success": not timed_out and exit_code == 0, "exit_code": exit_code,
-            "timed_out": timed_out, "truncated": truncated, "python_version": PYTHON_VERSION,
-            "output": output.decode("utf-8", errors="replace")}
+    text = output.decode("utf-8", errors="replace")
+    result = {"success": not timed_out and exit_code == 0, "exit_code": exit_code,
+              "timed_out": timed_out, "truncated": truncated, "python_version": PYTHON_VERSION, "output": text}
+    if capture_output:
+        result.update(output_lines=text.splitlines(), output_truncated=truncated)
+    return result
 
 
-def execute_local_python(code=None, path=None, timeout=20):
+def execute_local_python(code=None, path=None, timeout=20, *, capture_output=False):
     if (code is None) == (path is None):
         raise ValueError("请提供 code 或 path 中的一项")
     if type(timeout) is not int or not 1 <= timeout <= 120:
         raise ValueError("timeout 应为 1 到 120 秒")
+    if type(capture_output) is not bool:
+        raise ValueError("capture_output 应为布尔值")
     if path is not None:
         if not isinstance(path, (str, Path)) or not str(path).strip():
             raise ValueError("请提供本地 .py 文件路径")
@@ -111,7 +116,7 @@ def execute_local_python(code=None, path=None, timeout=20):
         script = script.resolve(strict=True)
         if script.drive.startswith("\\\\") or not script.is_file():
             raise ValueError("请提供本地磁盘上的 .py 文件")
-        return collect_python_output(script, timeout)
+        return collect_python_output(script, timeout, capture_output)
     if not isinstance(code, str) or not code.strip():
         raise ValueError("请输入 Python 代码")
     if len(code.encode("utf-8")) > 32768:
@@ -119,7 +124,7 @@ def execute_local_python(code=None, path=None, timeout=20):
     with TemporaryDirectory(prefix="ha-python-test-") as directory:
         script = Path(directory) / "test_code.py"
         script.write_text(code, encoding="utf-8")
-        return collect_python_output(script, timeout)
+        return collect_python_output(script, timeout, capture_output)
 
 
 def read_output(stream, queue):
@@ -138,19 +143,19 @@ class PythonTestPage:
         self.directory = None
         self.stopping = False
         self.version = PYTHON_VERSION
-        self.status = tk.StringVar(value=f"内置 Python {self.version}")
-        toolbar = ttk.Frame(panel)
+        self.status = widgets.StringVar(value=f"内置 Python {self.version}")
+        toolbar = themed.Frame(panel)
         toolbar.pack(fill="x", pady=(0, 9))
-        self.run_button = ttk.Button(toolbar, text="运行", command=self.run, style="Action.TButton")
+        self.run_button = themed.Button(toolbar, text="运行", command=self.run, style="Action.TButton")
         self.run_button.pack(side="left")
-        self.stop_button = ttk.Button(toolbar, text="停止", command=self.stop, state="disabled")
+        self.stop_button = themed.Button(toolbar, text="停止", command=self.stop, state="disabled")
         self.stop_button.pack(side="left", padx=6)
-        ttk.Button(toolbar, text="清空输出", command=self.clear_output).pack(side="left")
-        ttk.Label(toolbar, textvariable=self.status).pack(side="right")
-        panes = ttk.Panedwindow(panel, orient="vertical")
+        themed.Button(toolbar, text="清空输出", command=self.clear_output).pack(side="left")
+        themed.Label(toolbar, textvariable=self.status).pack(side="right")
+        panes = themed.Panedwindow(panel, orient="vertical")
         panes.pack(fill="both", expand=True)
-        editor = ttk.Labelframe(panes, text="Python 代码", padding=6)
-        console = ttk.Labelframe(panes, text="运行输出", padding=6)
+        editor = themed.LabelFrame(panes, text="Python 代码", padding=6)
+        console = themed.LabelFrame(panes, text="运行输出", padding=6)
         panes.add(editor, weight=3)
         panes.add(console, weight=2)
         self.code = self.text_area(editor, height=12, wrap="none", editor=True)
@@ -160,9 +165,9 @@ class PythonTestPage:
 
     @staticmethod
     def text_area(parent, height, wrap, *, editor=False):
-        scroll = ttk.Scrollbar(parent)
+        scroll = themed.Scrollbar(parent)
         scroll.pack(side="right", fill="y")
-        text_type = SyntaxText if editor else tk.Text
+        text_type = SyntaxText if editor else widgets.Text
         language = {"language": "python3"} if editor else {}
         field = text_type(parent, **language, height=height, wrap=wrap, font=("Consolas", 11),
                         background=FIELD, foreground=INK, insertbackground=INK,

@@ -1,9 +1,10 @@
-"在 Tk 画布上绘制可选择和拖动的 JSON UI 控件。"
+"在 Qt 画布上绘制可选择和拖动的 JSON UI 控件。"
 from functools import lru_cache
 from math import ceil, cos, radians, sin
-import tkinter as tk
+from bedrock_ui.qt_api import ui as widgets
 
-from PIL import Image, ImageChops, ImageDraw, ImageOps, ImageTk
+from PIL import Image, ImageChops, ImageDraw, ImageOps
+from bedrock_ui.qt_api import pil_pixmap
 
 from bedrock_ui.skin import TEXTURE_FOLDER, nine_slice, slice_edges
 from mod_editor.documents import linked, parse_jsonc, read_source
@@ -12,6 +13,7 @@ from .layout import ANCHORS, font_size, intersects, line_height, numeric, previe
 
 NEAREST = Image.Resampling.NEAREST
 SWITCH_TEXTURES = {"toggle_off", "toggle_on", "toggle_off_hover", "toggle_on_hover"}
+EDIT_BOX_TEXTURES = {"edit_box_indent", "edit_box_indent_hover", "edit_box_indent_locked"}
 CONTAINERS = {"screen", "panel", "stack_panel", "input_panel", "scroll_view", "collection_panel", "factory"}
 
 
@@ -145,51 +147,23 @@ def rotated_image(image, x, y, pivot, angle, resample):
     return turned, new_cx - turned.width / 2, new_cy - turned.height / 2
 
 
-class Preview(tk.Canvas):
-    def __init__(self, parent, select, transform):
-        super().__init__(parent, background="#161b20", highlightthickness=0, width=440, height=290)
-        self.select, self.transform = select, transform
-        self.dimensions = (427, 240)
-        self.zoom, self.pan = 1, (0, 0)
-        self.scale, self.origin = 1, (0, 0)
-        self.frames, self.images = [], []
-        self.assets = self.owner = self.selected = self.background_image = None
-        self.drag = None
-        self.bind("<Configure>", lambda event: self.paint())
-        self.bind("<MouseWheel>", self.on_zoom)
-        self.bind("<ButtonPress-1>", self.press)
-        self.bind("<B1-Motion>", self.move)
-        self.bind("<ButtonRelease-1>", self.release)
-        self.bind("<ButtonPress-2>", self.start_pan)
-        self.bind("<B2-Motion>", self.pan_canvas)
-
-    def show(self, frames, assets, owner, selected, dimensions):
-        self.frames, self.assets, self.owner, self.selected = frames, assets, owner, selected
-        self.dimensions = dimensions
-        self.paint()
-
-    def reset_view(self):
-        self.zoom, self.pan = 1, (0, 0)
-        self.paint()
-
-    def start_pan(self, event):
-        self.pan_origin = event.x - self.pan[0], event.y - self.pan[1]
-
-    def pan_canvas(self, event):
-        self.pan = event.x - self.pan_origin[0], event.y - self.pan_origin[1]
-        self.paint()
-
-    def on_zoom(self, event):
-        self.zoom = min(4, max(0.3, self.zoom * (1.15 if event.delta > 0 else 1 / 1.15)))
-        self.paint()
-
+class ControlPainter:
     def point(self, x, y):
         return self.origin[0] + x * self.scale, self.origin[1] + y * self.scale
 
-    def image(self, x, y, source):
-        photo = ImageTk.PhotoImage(source, master=self)
-        self.images.append(photo)
-        self.create_image(x, y, anchor="nw", image=photo)
+    def paint_controls(self, frames, viewport):
+        for frame in frames:
+            x, y, fw, fh = frame.rect
+            bounds = (*self.point(x, y), *self.point(x + fw, y + fh))
+            clip = frame.clip
+            if clip:
+                clip = (*self.point(*clip[:2]), *self.point(*clip[2:]))
+            area = intersects(clip, viewport)
+            if frame.node.kind != "image" or numeric(frame.properties.get("rotate_angle")) % 360 == 0:
+                area = intersects(area, bounds)
+            if area[0] >= area[2] or area[1] >= area[3] or frame.properties["_alpha"] <= 0:
+                continue
+            self.draw_control(frame, bounds, area)
 
     def texture(self, props, bounds, crop, fallback=None):
         path = self.assets.texture(props.get("texture"), self.owner) if self.assets else None
@@ -210,6 +184,10 @@ class Preview(tk.Canvas):
             meta = texture_metadata(meta_path, meta_path.stat().st_mtime_ns) if meta_path.is_file() and not linked(meta_path) else {}
             if fallback and not meta and fallback.startswith("normal_"):
                 meta = {"nineslice_size": 2}
+            if (path.parent.name == "ui" and path.stem in EDIT_BOX_TEXTURES
+                    and not legacy_nine_slice(props) and not any(borders(props, meta))):
+                # 编辑器模板里的零值沿用原版输入框贴图的九宫边距。
+                props = props | {"nineslice_size": meta.get("nineslice_size", 2)}
             if path.parent.name == "ui" and path.stem in SWITCH_TEXTURES and "keep_ratio" not in props:
                 props = props | {"keep_ratio": True}
             if (props.get("keep_ratio") and not props.get("fill") and not any(borders(props, meta))
@@ -254,48 +232,6 @@ class Preview(tk.Canvas):
             tile = image.crop((round(cl - x), round(ct - y), round(cr - x), round(cb - y)))
             if tile.width and tile.height:
                 self.image(cl, ct, tile)
-
-    def paint(self):
-        self.delete("all")
-        self.images.clear()
-        w, h = self.dimensions
-        width, height = max(50, self.winfo_width()), max(50, self.winfo_height())
-        self.scale = max(0.08, min((width - 28) / w, (height - 28) / h)) * self.zoom
-        self.origin = ((width - w * self.scale) / 2 + self.pan[0], (height - h * self.scale) / 2 + self.pan[1])
-        left, top = self.origin
-        right, bottom = self.point(w, h)
-        self.create_rectangle(left, top, right, bottom, fill="#29343c", outline="#73818c")
-        if self.background_image is not None:
-            target = min(1800, max(1, round(right-left))), min(1200, max(1, round(bottom-top)))
-            self.image(left, top, self.background_image.resize(target))
-        else:
-            for x in (w / 4, w / 2, w * 3 / 4):
-                cx, _ = self.point(x, 0)
-                self.create_line(cx, top, cx, bottom, fill="#3d4a53", dash=(2, 5))
-            for y in (h / 4, h / 2, h * 3 / 4):
-                _, cy = self.point(0, y)
-                self.create_line(left, cy, right, cy, fill="#3d4a53", dash=(2, 5))
-        for frame in self.frames:
-            x, y, fw, fh = frame.rect
-            bounds = (*self.point(x, y), *self.point(x + fw, y + fh))
-            clip = frame.clip
-            if clip:
-                clip = (*self.point(*clip[:2]), *self.point(*clip[2:]))
-            area = intersects(clip, (left, top, right, bottom))
-            if frame.node.kind != "image" or numeric(frame.properties.get("rotate_angle")) % 360 == 0:
-                area = intersects(area, bounds)
-            if area[0] >= area[2] or area[1] >= area[3] or frame.properties["_alpha"] <= 0:
-                continue
-            self.draw_control(frame, bounds, area)
-        frame = next((frame for frame in self.frames if frame.node is self.selected), None)
-        if frame:
-            x, y, fw, fh = frame.rect
-            lx, ty = self.point(x, y)
-            rx, by = self.point(x + fw, y + fh)
-            self.create_rectangle(lx, ty, rx, by, outline="#87efca", width=2, tags=("selection",))
-            if frame.node.path and frame.node.kind != "screen":
-                self.create_rectangle(rx - 5, by - 5, rx + 5, by + 5, fill="#87efca",
-                                      outline="#101816", tags=("selection", "resize"))
 
     def draw_item(self, props, bounds, area):
         from .items import item_properties
@@ -372,9 +308,100 @@ class Preview(tk.Canvas):
             baseline += line
         self.draw_clipped_image(raster, left, top, area)
 
+def render_preview(frames, assets, owner, dimensions, scale, background=None):
+    width, height = dimensions
+    painter = ImagePainter(Image.new("RGBA", (width * scale, height * scale), background),
+                           assets, owner, scale)
+    painter.paint_controls(frames, (0, 0, *painter.target.size))
+    return painter.target
+
+
+class ImagePainter(ControlPainter):
+    def __init__(self, target, assets, owner, scale):
+        self.target, self.assets, self.owner = target, assets, owner
+        self.scale, self.origin = scale, (0, 0)
+
+    def image(self, x, y, source):
+        self.target.alpha_composite(source, (round(x), round(y)))
+
+
+class Preview(widgets.Canvas, ControlPainter):
+    def __init__(self, parent, select, transform):
+        super().__init__(parent, background="#161b20", highlightthickness=0, width=440, height=290)
+        self.select, self.transform = select, transform
+        self.dimensions = (427, 240)
+        self.zoom, self.pan = 1, (0, 0)
+        self.scale, self.origin = 1, (0, 0)
+        self.frames, self.images = [], []
+        self.assets = self.owner = self.selected = self.background_image = None
+        self.drag = None
+        self.bind("<Configure>", lambda event: self.paint())
+        self.bind("<MouseWheel>", self.on_zoom)
+        self.bind("<ButtonPress-1>", self.press)
+        self.bind("<B1-Motion>", self.drag_control)
+        self.bind("<ButtonRelease-1>", self.release)
+        self.bind("<ButtonPress-2>", self.start_pan)
+        self.bind("<B2-Motion>", self.pan_canvas)
+
+    def show(self, frames, assets, owner, selected, dimensions):
+        self.frames, self.assets, self.owner, self.selected = frames, assets, owner, selected
+        self.dimensions = dimensions
+        self.paint()
+
+    def reset_view(self):
+        self.zoom, self.pan = 1, (0, 0)
+        self.paint()
+
+    def start_pan(self, event):
+        self.pan_origin = event.x - self.pan[0], event.y - self.pan[1]
+
+    def pan_canvas(self, event):
+        self.pan = event.x - self.pan_origin[0], event.y - self.pan_origin[1]
+        self.paint()
+
+    def on_zoom(self, event):
+        self.zoom = min(4, max(0.3, self.zoom * (1.15 if event.delta > 0 else 1 / 1.15)))
+        self.paint()
+
+    def image(self, x, y, source):
+        photo = pil_pixmap(source, master=self)
+        self.images.append(photo)
+        self.create_image(x, y, anchor="nw", image=photo)
+
+    def paint(self):
+        self.delete("all")
+        self.images.clear()
+        w, h = self.dimensions
+        width, height = max(50, self.winfo_width()), max(50, self.winfo_height())
+        self.scale = max(0.08, min((width - 28) / w, (height - 28) / h)) * self.zoom
+        self.origin = ((width - w * self.scale) / 2 + self.pan[0], (height - h * self.scale) / 2 + self.pan[1])
+        left, top = self.origin
+        right, bottom = self.point(w, h)
+        self.create_rectangle(left, top, right, bottom, fill="#29343c", outline="#73818c")
+        if self.background_image is not None:
+            target = min(1800, max(1, round(right-left))), min(1200, max(1, round(bottom-top)))
+            self.image(left, top, self.background_image.resize(target))
+        else:
+            for x in (w / 4, w / 2, w * 3 / 4):
+                cx, _ = self.point(x, 0)
+                self.create_line(cx, top, cx, bottom, fill="#3d4a53", dash=(2, 5))
+            for y in (h / 4, h / 2, h * 3 / 4):
+                _, cy = self.point(0, y)
+                self.create_line(left, cy, right, cy, fill="#3d4a53", dash=(2, 5))
+        self.paint_controls(self.frames, (left, top, right, bottom))
+        frame = next((frame for frame in self.frames if frame.node is self.selected), None)
+        if frame:
+            x, y, fw, fh = frame.rect
+            lx, ty = self.point(x, y)
+            rx, by = self.point(x + fw, y + fh)
+            self.create_rectangle(lx, ty, rx, by, outline="#87efca", width=2, tags=("selection",))
+            if frame.node.path and frame.node.kind != "screen":
+                self.create_rectangle(rx - 5, by - 5, rx + 5, by + 5, fill="#87efca",
+                                      outline="#101816", tags=("selection", "resize"))
+
     def press(self, event):
         x, y = self.canvasx(event.x), self.canvasy(event.y)
-        resizing = "resize" in self.gettags("current")
+        resizing = "resize" in self.tags_at(event.x, event.y)
         selected = next((frame for frame in self.frames if frame.node is self.selected), None)
         frame = selected if resizing else next((item for item in reversed(self.frames) if item.node.path and self.hit(item, x, y)), None)
         if frame is None:
@@ -389,7 +416,7 @@ class Preview(tk.Canvas):
         x, y = (x - self.origin[0]) / self.scale, (y - self.origin[1]) / self.scale
         return frame.properties["_alpha"] > 0 and bounds[0] <= x <= bounds[2] and bounds[1] <= y <= bounds[3]
 
-    def move(self, event):
+    def drag_control(self, event):
         if not self.drag:
             return
         _, x, y, resize = self.drag

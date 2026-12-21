@@ -14,8 +14,8 @@ import sys
 import tempfile
 import threading
 from time import monotonic
-import tkinter as tk
-from tkinter import font, ttk
+from bedrock_ui.qt_api import ui as widgets
+from bedrock_ui.qt_api import font, themed
 from uuid import uuid4
 import winreg
 import zipfile
@@ -24,7 +24,8 @@ import zlib
 from fissix.pgen2.parse import ParseError
 from fissix.pgen2.tokenize import TokenError
 
-from PIL import Image, ImageOps, ImageTk
+from PIL import Image, ImageOps
+from bedrock_ui.qt_api import pil_pixmap
 from work_library.addon_config import AddonConfigDialog, is_map_save, save_addon_configuration
 from work_library.map_pack_import import ImportWindow, discover_packs, linked, project_pack_roots, skipped_entries
 from bedrock_ui.dialogs import CenteredDialog, ask_text, filedialog, messagebox, simpledialog
@@ -167,6 +168,47 @@ def placeholder_cover(size, kind, skin):
     return image
 
 
+def read_updated_time(value, folder):
+    if isinstance(value, str):
+        try:
+            return datetime.fromisoformat(value).astimezone()
+        except ValueError:
+            for pattern in ("%Y/%m/%d %H:%M:%S", "%m/%d/%Y %H:%M:%S"):
+                try:
+                    return datetime.strptime(value, pattern).astimezone()
+                except ValueError:
+                    continue
+    return datetime.fromtimestamp(folder.stat().st_mtime).astimezone()
+
+
+def update_project_timestamp(project):
+    from mod_editor.documents import Configuration, Document
+
+    folder = project.folder
+    if linked(folder):
+        raise ValueError("不能写入链接目录的作品时间")
+    folder = folder.resolve(strict=True)
+    updated = datetime.now().astimezone().replace(microsecond=0)
+    path = folder / "work.mcscfg"
+    if path.exists() or linked(path):
+        record = Configuration(path, folder, folder, "其他 JSON", "工程", path.stem)
+        document = Document(record)
+        data = document.node(())
+        if not isinstance(data, dict):
+            raise ValueError("work.mcscfg 的根节点应为对象")
+        old = data.get("UpdateTime")
+        pattern = "%Y/%m/%d %H:%M:%S"
+        if isinstance(old, str) and re.match(r"^\d{1,2}/\d{1,2}/\d{4} ", old):
+            pattern = "%m/%d/%Y %H:%M:%S"
+        value = updated.strftime(pattern)
+        document.source = (document.replace(("UpdateTime",), value) if "UpdateTime" in data
+                           else document.replace((), data | {"UpdateTime": value}))
+        document.save()
+    else:
+        os.utime(folder, (folder.stat().st_atime, updated.timestamp()))
+    project.updated = updated
+
+
 def read_project(folder, label):
     config = read_json(folder / "work.mcscfg")
     studio = read_json(folder / "studio.json") if not config.get("Name") else {}
@@ -181,10 +223,7 @@ def read_project(folder, label):
             except (OSError, UnicodeError):
                 pass
     name = name or folder.name
-    try:
-        updated = datetime.fromisoformat(config.get("UpdateTime")).astimezone()
-    except (ValueError, TypeError):
-        updated = datetime.fromtimestamp(folder.stat().st_mtime).astimezone()
+    updated = read_updated_time(config.get("UpdateTime"), folder)
     cover = next((folder / filename for filename in ("world_icon.jpeg", "world_icon.png", "pack_icon.png")
                   if (folder / filename).is_file()), None)
     if cover is None and label == "附加包":
@@ -257,7 +296,7 @@ def rewrite_copy_metadata(staged, source, target, name, kind):
             path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
-def duplicate_project(project, workspace, existing_names):
+def duplicate_project(project, workspace, existing_names, *, randomize=False):
     workspace = workspace.resolve(strict=True)
     if linked(project.folder):
         raise ValueError("无法复制链接类型的工程目录")
@@ -276,6 +315,10 @@ def duplicate_project(project, workspace, existing_names):
         staged = Path(staging) / "work"
         shutil.copytree(source, staged, ignore=skipped_entries)
         rewrite_copy_metadata(staged, source, target, name, project.kind)
+        if randomize:
+            from work_library.addon_uuid import regenerate_uuids
+
+            regenerate_uuids(staged)
         os.utime(staged, None)
         result = read_project(staged, project.kind)
         if result is None:
@@ -509,22 +552,22 @@ def backup_projects(collection, projects, target, report_progress):
                         archive.write(entry, relative / name, compress_type=compression)
 
 
-class ProjectCard(tk.Frame):
+class ProjectCard(widgets.Frame):
     def __init__(self, library):
         super().__init__(library.grid, bg=PAPER, padx=9, pady=7)
         self.backing = texture_frame(self, "background_panel")
         self.library = library
         self.project = None
-        self.cover = tk.Canvas(self, bg=FIELD, highlightthickness=2,
+        self.cover = widgets.Canvas(self, bg=FIELD, highlightthickness=2,
                                highlightbackground="#505050", cursor="hand2")
         self.cover.pack(fill="x")
         self.picture = self.cover.create_image(0, 0, anchor="n")
         self.cover_mask = self.cover.create_rectangle(0, 0, 0, 0, fill=FIELD, outline="", state="hidden")
         self.cover.bind("<Configure>", self.center_cover)
-        self.title = tk.Label(self, bg=PAPER, fg=PAPER_INK, anchor="w",
+        self.title = widgets.Label(self, bg=PAPER, fg=PAPER_INK, anchor="w",
                               font=("Microsoft YaHei UI", 11, "bold"))
         self.title.pack(fill="x", pady=(3, 0))
-        self.detail = tk.Label(self, bg=PAPER, fg=PAPER_MUTED, anchor="w",
+        self.detail = widgets.Label(self, bg=PAPER, fg=PAPER_MUTED, anchor="w",
                                font=("Microsoft YaHei UI", 9))
         self.detail.pack(fill="x")
         for widget in (self, self.backing, self.cover, self.title, self.detail):
@@ -561,14 +604,14 @@ class ProjectCard(tk.Frame):
         image = library.thumbnails.get(project.cover)
         if image is None:
             if project.kind not in library.placeholders:
-                library.placeholders[project.kind] = ImageTk.PhotoImage(
+                library.placeholders[project.kind] = pil_pixmap(
                     placeholder_cover(library.cover_size, project.kind, skin_for(library.window)), master=library.window)
             image = library.placeholders[project.kind]
         self.set_cover(image)
         name = project.name if len(project.name) <= 16 else project.name[:15] + "…"
         self.title.configure(text=name)
         tag = library.tags.get(str(project.folder))
-        self.detail.configure(text=f"{project.updated:%Y-%m-%d}  ·  {tag or project.kind}")
+        self.detail.configure(text=f"{project.updated:%Y-%m-%d %H:%M}  ·  {tag or project.kind}")
         self.grid(row=row, column=column, sticky="nsew", padx=5, pady=5)
 
 class ProjectLibrary:
@@ -586,7 +629,7 @@ class ProjectLibrary:
                                               size=size).metrics("linespace") for size in (11, 9)) + 44
         self.projects = []
         self.location = None
-        self.path_display = tk.StringVar(value="正在查找 MCStudioDownload…")
+        self.path_display = widgets.StringVar(value="正在查找 MCStudioDownload…")
         self.tags = read_json(STATE)
         self.thumbnails = {}
         self.placeholders = {}
@@ -606,18 +649,18 @@ class ProjectLibrary:
         self.active_dialog = None
         self.game_test_dialog = None
         self.export_results = Queue()
-        self.query = tk.StringVar()
-        self.tag_filter = tk.StringVar(value="所有标签")
-        self.sort_order = tk.StringVar(value="修改时间 ↓")
-        self.autostart = tk.BooleanVar(value=startup_enabled())
-        self.status = tk.StringVar()
-        self.header = tk.Frame(panel, bg=BG, padx=22, pady=14)
+        self.query = widgets.StringVar()
+        self.tag_filter = widgets.StringVar(value="所有标签")
+        self.sort_order = widgets.StringVar(value="修改时间 ↓")
+        self.autostart = widgets.BooleanVar(value=startup_enabled())
+        self.status = widgets.StringVar()
+        self.header = widgets.Frame(panel, bg=BG, padx=22, pady=14)
         self.header.pack(fill="x")
         self.label(self.header, "本地作品库", 22, BG, bold=True).pack(anchor="w")
-        tk.Frame(self.header, bg=RIM, height=2).pack(fill="x", pady=(7, 0))
-        bar = tk.Frame(self.header, bg=BG)
+        widgets.Frame(self.header, bg=RIM, height=2).pack(fill="x", pady=(7, 0))
+        bar = widgets.Frame(self.header, bg=BG)
         bar.pack(fill="x", pady=(12, 0))
-        categories = tk.Frame(bar, bg=BG)
+        categories = widgets.Frame(bar, bg=BG)
         categories.pack(side="left")
         self.kind_buttons = {}
         for column, (kind, icon) in enumerate((("全部", "desktop_library_grid"), ("地图", "world_glyph_color_2x"),
@@ -628,18 +671,20 @@ class ProjectLibrary:
             button.grid(row=0, column=column, sticky="ew", padx=(0, 6))
             self.kind_buttons[kind] = button
         self.button(bar, "刷新", self.refresh).pack(side="left", padx=(0, 7))
+        self.button(bar, "新建作品…", self.open_create_project).pack(side="left", padx=(0, 7))
+        self.button(bar, "本地导入…", self.open_import_project).pack(side="left", padx=(0, 7))
         self.external_test_button = self.button(bar, "测试本地地图…", self.open_test_map_menu)
         self.external_test_button.pack(side="left", padx=(0, 7))
         self.button(bar, "备份作品…", self.open_backup).pack(side="left", padx=(0, 7))
         toggle(bar, "开机自启动", self.autostart, command=self.toggle_startup).pack(side="right")
-        directory = tk.Frame(self.header, bg=BG)
+        directory = widgets.Frame(self.header, bg=BG)
         directory.pack(fill="x", pady=(8, 0))
         self.choose_button = self.button(directory, "选择下载目录…", self.choose_download)
         self.choose_button.pack(side="left", padx=(0, 8))
         self.account_picker = dropdown(directory, width=26)
         self.account_picker.bind("<<ComboboxSelected>>", self.choose_account)
-        tk.Label(directory, textvariable=self.path_display, bg=BG, fg=MUTED, anchor="w").pack(side="left", fill="x", expand=True)
-        filters = tk.Frame(self.header, bg=BG)
+        widgets.Label(directory, textvariable=self.path_display, bg=BG, fg=MUTED, anchor="w").pack(side="left", fill="x", expand=True)
+        filters = widgets.Frame(self.header, bg=BG)
         filters.pack(fill="x", pady=(12, 0))
         search = SearchField(filters, "搜索作品", textvariable=self.query, search=True)
         search.pack(side="left", fill="x", expand=True)
@@ -652,14 +697,14 @@ class ProjectLibrary:
         sorter.pack(side="right", padx=(10, 0))
         sorter.bind("<<ComboboxSelected>>", self.reset_page)
         self.query.trace_add("write", self.reset_page)
-        footer = tk.Frame(panel, bg=BG, padx=22, pady=12)
+        footer = widgets.Frame(panel, bg=BG, padx=22, pady=12)
         footer.pack(side="bottom", fill="x")
         self.navigation = PageNavigation(footer, self.step)
         self.navigation.pack(side="right")
-        tk.Label(footer, textvariable=self.status, bg=BG, fg=MUTED).pack(side="left")
+        widgets.Label(footer, textvariable=self.status, bg=BG, fg=MUTED).pack(side="left")
         self.loading_bar = progress(footer, mode="indeterminate", length=95,
                                            style="Library.Horizontal.TProgressbar")
-        self.grid = tk.Frame(panel, bg=BG, padx=16)
+        self.grid = widgets.Frame(panel, bg=BG, padx=16)
         self.grid.pack(fill="both", expand=True)
         self.grid.bind("<Configure>", self.schedule_resize)
         self.empty_label = self.label(self.grid, "", 13, BG)
@@ -671,7 +716,7 @@ class ProjectLibrary:
 
     @staticmethod
     def label(parent, value, size, color, bold=False, **options):
-        return tk.Label(parent, text=value, bg=color, fg=INK,
+        return widgets.Label(parent, text=value, bg=color, fg=INK,
                         font=("Microsoft YaHei UI", size, "bold" if bold else "normal"), **options)
 
     @staticmethod
@@ -797,7 +842,7 @@ class ProjectLibrary:
                 break
             if version != self.page_version:
                 continue
-            thumbnail = ImageTk.PhotoImage(image, master=self.window) if image is not None else None
+            thumbnail = pil_pixmap(image, master=self.window) if image is not None else None
             self.thumbnails[path] = thumbnail
             if thumbnail:
                 for card in self.visible_covers.get(path, ()):
@@ -955,7 +1000,7 @@ class ProjectLibrary:
         file_state = "normal" if self.pending_project is None else "disabled"
         menu.add_command(label="复制作品", command=lambda: self.copy_project(project), state=file_state)
         menu.add_command(label="删除…", command=lambda: self.delete_project(project), state=file_state)
-        menu.tk_popup(event.x_root, event.y_root)
+        menu.popup(event.x_root, event.y_root)
 
     def focus_active_dialog(self):
         if self.active_dialog is not None and self.active_dialog.winfo_exists():
@@ -967,6 +1012,51 @@ class ProjectLibrary:
         if not self.focus_active_dialog():
             self.ui.open_mod_editor(project)
 
+    def open_create_project(self):
+        if self.focus_active_dialog() or not self.can_start_project_task("新建作品"):
+            return
+        from work_library.creation_dialog import CreationDialog
+        self.active_dialog = CreationDialog(self)
+
+    def create_work(self, kind, name, options, edit):
+        from work_library.project_creation import create_project
+
+        cpp = self.location.cpp
+        self.start_new_work("新建作品", kind, name, lambda: create_project(cpp, kind, name, **options), edit)
+
+    def open_import_project(self):
+        if self.focus_active_dialog() or not self.can_start_project_task("本地导入"):
+            return
+        from work_library.creation_dialog import ImportProjectDialog
+        self.active_dialog = ImportProjectDialog(self)
+
+    def import_work(self, kind, source, name):
+        from work_library.project_import import import_project
+
+        cpp = self.location.cpp
+        self.start_new_work("本地导入", kind, name or source.stem, lambda: import_project(cpp, source, kind, name), False)
+
+    def start_new_work(self, title, kind, name, operation, edit):
+        from work_library.project_creation import PROJECT_KINDS
+
+        placeholder = Project(self.location.cpp, PROJECT_KINDS[kind][1], name, datetime.now().astimezone(), None)
+
+        def create():
+            result = operation()
+            return read_project(Path(result["path"]), result["kind"])
+
+        def complete(_project, created):
+            self.projects.append(created)
+            self.select_kind(created.kind)
+            self.status.set(f"{title}完成 · {created.name}")
+            if edit:
+                self.open_mod_editor(created)
+
+        self.start_project_task(placeholder, title, f"正在处理「{name}」…", create, complete)
+
+    def mark_project_editing(self, project):
+        update_project_timestamp(project)
+
     def open_test_map_menu(self):
         if self.focus_active_dialog() or not self.can_start_project_task("测试本地地图", require_library=False):
             return
@@ -974,7 +1064,7 @@ class ProjectLibrary:
         menu = PixelMenu(button)
         menu.add_command("选择 ZIP 地图…", lambda: self.choose_test_map(archive=True))
         menu.add_command("选择地图文件夹…", lambda: self.choose_test_map(archive=False))
-        menu.tk_popup(button.winfo_rootx(), button.winfo_rooty() + button.winfo_height())
+        menu.popup(button.winfo_rootx(), button.winfo_rooty() + button.winfo_height())
 
     def choose_test_map(self, *, archive):
         if archive:
@@ -1152,7 +1242,7 @@ class ProjectLibrary:
         if self.focus_active_dialog() or not self.can_start_project_task(title):
             return
         name = ask_text(title, "作品名称", parent=self.window, initialvalue=project.name)
-        if name is None or name.strip() == project.name:
+        if name is None:
             return
         if not 1 <= len(name.strip()) <= 80 or any(ord(char) < 32 for char in name):
             messagebox.showerror(title, "作品名称应为 1 到 80 个字符，且不能包含换行等控制字符", parent=self.window)
@@ -1241,16 +1331,16 @@ class ProjectLibrary:
         self.active_dialog = dialog
         dialog.geometry("440x230")
         dialog.bind("<Escape>", lambda _: dialog.dismiss())
-        panel = ttk.Frame(dialog, padding=16)
+        panel = themed.Frame(dialog, padding=16)
         panel.pack(fill="both", expand=True)
-        ttk.Label(panel, text="选择要备份的作品分类").pack(anchor="w", pady=(0, 10))
-        scope = tk.StringVar(master=dialog, value=initial)
+        themed.Label(panel, text="选择要备份的作品分类").pack(anchor="w", pady=(0, 10))
+        scope = widgets.StringVar(master=dialog, value=initial)
         for kind, items in projects.items():
-            option = ttk.Radiobutton(panel, text=f"全部{kind}（{len(items)} 个）", variable=scope, value=kind)
+            option = themed.Radiobutton(panel, text=f"全部{kind}（{len(items)} 个）", variable=scope, value=kind)
             option.pack(anchor="w", pady=2)
             if not items:
                 option.state(["disabled"])
-        ttk.Label(panel, text="每个工程保留原文件和编辑信息，跳过符号链接与目录联接。",
+        themed.Label(panel, text="每个工程保留原文件和编辑信息，跳过符号链接与目录联接。",
                   wraplength=395).pack(anchor="w", pady=(10, 0))
 
         def choose_destination():
@@ -1258,10 +1348,10 @@ class ProjectLibrary:
             collection = root / ("Map" if kind == "地图" else "AddOn")
             dialog.dismiss(lambda: self.start_backup(collection, kind, projects[kind]))
 
-        footer = ttk.Frame(panel)
+        footer = themed.Frame(panel)
         footer.pack(side="bottom", fill="x", pady=(12, 0))
-        ttk.Button(footer, text="选择保存位置…", command=choose_destination).pack(side="right")
-        ttk.Button(footer, text="取消", command=dialog.dismiss).pack(side="right", padx=(0, 8))
+        themed.Button(footer, text="选择保存位置…", command=choose_destination).pack(side="right")
+        themed.Button(footer, text="取消", command=dialog.dismiss).pack(side="right", padx=(0, 8))
         dialog.show()
 
     def start_backup(self, collection, kind, projects):
@@ -1292,14 +1382,14 @@ class ProjectLibrary:
         self.active_dialog = dialog
         dialog.geometry("460x455")
         dialog.bind("<Escape>", lambda _: dialog.dismiss())
-        panel = ttk.Frame(dialog, padding=16)
+        panel = themed.Frame(dialog, padding=16)
         panel.pack(fill="both", expand=True)
-        ttk.Label(panel, text=project.name, wraplength=386).pack(anchor="w", pady=(0, 10))
-        scope = tk.StringVar(master=dialog, value="standard")
+        themed.Label(panel, text=project.name, wraplength=386).pack(anchor="w", pady=(0, 10))
+        scope = widgets.StringVar(master=dialog, value="standard")
         scopes = [("standard", "普通导出"), ("editor", "包含编辑信息")]
         if project.kind == "附加包":
             scopes.append(("packs", "仅行为包和资源包"))
-        clean_idea = tk.BooleanVar(master=dialog)
+        clean_idea = widgets.BooleanVar(master=dialog)
         idea_overridden = False
 
         def update_cleanup_default():
@@ -1311,12 +1401,12 @@ class ProjectLibrary:
             idea_overridden = True
 
         for value, label in scopes:
-            ttk.Radiobutton(panel, text=label, variable=scope, value=value,
+            themed.Radiobutton(panel, text=label, variable=scope, value=value,
                             command=update_cleanup_default).pack(anchor="w", pady=2)
-        clean_python = tk.BooleanVar(master=dialog)
-        clean_docstrings = tk.BooleanVar(master=dialog)
-        protect_docstrings = tk.BooleanVar(master=dialog, value=True)
-        clean_pyc = tk.BooleanVar(master=dialog)
+        clean_python = widgets.BooleanVar(master=dialog)
+        clean_docstrings = widgets.BooleanVar(master=dialog)
+        protect_docstrings = widgets.BooleanVar(master=dialog, value=True)
+        clean_pyc = widgets.BooleanVar(master=dialog)
         excluded = frozenset()
 
         def choose_exclusions():
@@ -1335,13 +1425,13 @@ class ProjectLibrary:
                 excluded = chosen
                 exclude_button.configure(text=f"原样保留指定 .py 文件…（{len(excluded)}）")
 
-        ttk.Checkbutton(panel, text="清理 Python 注释", variable=clean_python).pack(anchor="w", pady=(12, 0))
-        ttk.Checkbutton(panel, text="清理 Python 文档字符串", variable=clean_docstrings).pack(anchor="w", pady=(2, 0))
-        ttk.Checkbutton(panel, text="自动保护运行时文档字符串", variable=protect_docstrings).pack(anchor="w", padx=16)
-        exclude_button = ttk.Button(panel, text="原样保留指定 .py 文件…（0）", command=choose_exclusions)
+        themed.Checkbutton(panel, text="清理 Python 注释", variable=clean_python).pack(anchor="w", pady=(12, 0))
+        themed.Checkbutton(panel, text="清理 Python 文档字符串", variable=clean_docstrings).pack(anchor="w", pady=(2, 0))
+        themed.Checkbutton(panel, text="自动保护运行时文档字符串", variable=protect_docstrings).pack(anchor="w", padx=16)
+        exclude_button = themed.Button(panel, text="原样保留指定 .py 文件…（0）", command=choose_exclusions)
         exclude_button.pack(anchor="w", pady=(4, 4))
-        ttk.Checkbutton(panel, text="清理 .pyc 文件", variable=clean_pyc).pack(anchor="w", pady=(2, 0))
-        ttk.Checkbutton(panel, text="清理 .idea", variable=clean_idea,
+        themed.Checkbutton(panel, text="清理 .pyc 文件", variable=clean_pyc).pack(anchor="w", pady=(2, 0))
+        themed.Checkbutton(panel, text="清理 .idea", variable=clean_idea,
                         command=remember_cleanup_choice).pack(anchor="w", pady=(2, 0))
 
         def choose_destination():
@@ -1350,32 +1440,32 @@ class ProjectLibrary:
             dialog.dismiss(lambda: self.export(project, selected == "editor", packs_only=selected == "packs",
                                                clean_pyc=omit_pyc, clean_idea=omit_idea, python_cleanup=cleanup))
 
-        footer = ttk.Frame(panel)
+        footer = themed.Frame(panel)
         footer.pack(side="bottom", fill="x", pady=(12, 0))
-        ttk.Button(footer, text="选择保存位置…", command=choose_destination).pack(side="right")
-        ttk.Button(footer, text="取消", command=dialog.dismiss).pack(side="right", padx=(0, 8))
+        themed.Button(footer, text="选择保存位置…", command=choose_destination).pack(side="right")
+        themed.Button(footer, text="取消", command=dialog.dismiss).pack(side="right", padx=(0, 8))
         dialog.show()
 
     @staticmethod
     def select_python_exclusions(parent, paths, current):
         dialog = CenteredDialog(parent, "选择原样保留的 Python 文件")
         dialog.geometry("720x465")
-        panel = ttk.Frame(dialog, padding=12)
+        panel = themed.Frame(dialog, padding=12)
         panel.pack(fill="both", expand=True)
-        query = tk.StringVar(dialog)
+        query = widgets.StringVar(dialog)
         search = SearchField(panel, "搜索相对路径", textvariable=query, search=True)
         search.pack(fill="x", pady=(0, 6))
-        rows = ttk.Frame(panel)
+        rows = themed.Frame(panel)
         rows.pack(fill="both", expand=True)
         selected = set(current).intersection(paths)
-        count = tk.StringVar(dialog, value=f"已选 {len(selected)} 个文件")
+        count = widgets.StringVar(dialog, value=f"已选 {len(selected)} 个文件")
 
         def toggle(path):
             selected.symmetric_difference_update((path,))
             count.set(f"已选 {len(selected)} 个文件")
 
         listing = CheckList(rows, "工程内相对路径", selected.__contains__, toggle)
-        scrollbar = ttk.Scrollbar(rows, orient="vertical", command=listing.yview)
+        scrollbar = themed.Scrollbar(rows, orient="vertical", command=listing.yview)
         scrollbar.pack(side="right", fill="y")
         listing.configure(yscrollcommand=scrollbar.set)
         listing.pack(side="left", fill="both", expand=True)
@@ -1386,9 +1476,9 @@ class ProjectLibrary:
 
         query.trace_add("write", filter_paths)
         filter_paths()
-        footer = ttk.Frame(panel)
+        footer = themed.Frame(panel)
         footer.pack(fill="x", pady=(10, 0))
-        ttk.Label(footer, textvariable=count).pack(side="left")
+        themed.Label(footer, textvariable=count).pack(side="left")
         confirmed = False
 
         def accept():
@@ -1396,8 +1486,8 @@ class ProjectLibrary:
             confirmed = True
             dialog.dismiss()
 
-        ttk.Button(footer, text="确定", style="Action.TButton", command=accept).pack(side="right")
-        ttk.Button(footer, text="取消", command=dialog.dismiss).pack(side="right", padx=(0, 8))
+        themed.Button(footer, text="确定", style="Action.TButton", command=accept).pack(side="right")
+        themed.Button(footer, text="取消", command=dialog.dismiss).pack(side="right", padx=(0, 8))
         dialog.bind("<Escape>", lambda _: dialog.dismiss())
         dialog.show()
         search.entry.focus_set()
@@ -1476,15 +1566,15 @@ class ProjectLibrary:
         self.active_dialog = viewer
         viewer.geometry("770x460")
         viewer.bind("<Escape>", lambda _: viewer.dismiss())
-        panel = ttk.Frame(viewer, padding=14)
+        panel = themed.Frame(viewer, padding=14)
         panel.pack(fill="both", expand=True)
-        ttk.Label(panel, text=f"{len(skipped)} 个文件无法清理，已按原字节写入 ZIP。").pack(anchor="w", pady=(0, 8))
-        footer = ttk.Frame(panel)
+        themed.Label(panel, text=f"{len(skipped)} 个文件无法清理，已按原字节写入 ZIP。").pack(anchor="w", pady=(0, 8))
+        footer = themed.Frame(panel)
         footer.pack(side="bottom", fill="x", pady=(8, 0))
-        ttk.Button(footer, text="关闭", command=viewer.dismiss).pack(side="right")
-        scroll = ttk.Scrollbar(panel)
+        themed.Button(footer, text="关闭", command=viewer.dismiss).pack(side="right")
+        scroll = themed.Scrollbar(panel)
         scroll.pack(side="right", fill="y")
-        body = tk.Text(panel, wrap="word", background=CARD, foreground=INK, yscrollcommand=scroll.set)
+        body = widgets.Text(panel, wrap="word", background=CARD, foreground=INK, yscrollcommand=scroll.set)
         body.pack(fill="both", expand=True)
         scroll.configure(command=body.yview)
         body.insert("1.0", "\n\n".join(f"{path}\n{reason}" for path, reason in skipped))

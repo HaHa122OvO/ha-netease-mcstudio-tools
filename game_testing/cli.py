@@ -1,5 +1,6 @@
 "同一 EXE 的本地测试命令，复用菜单运行中的 MCP 会话"
 from argparse import BooleanOptionalAction
+from functools import partial
 from http.client import HTTPConnection
 import json
 from pathlib import Path
@@ -33,6 +34,7 @@ def add_game_commands(commands):
         ("log", "read_game_test_log", "读取游戏或调试日志", False),
         ("hot-reload", "hot_reload_game_python", "同步 Python 改动并热更双端脚本", False),
         ("reload", "reload_game_world", "同步行为包和资源包后重载测试世界", False),
+        ("reload-json-ui", "reload_json_ui", "同步并重载 JSON UI", False),
         ("reload-materials", "reload_materials", "同步资源包并重载客户端材质", False),
         ("reload-shaders", "reload_shaders", "同步资源包并重载客户端 Shader", False),
         ("exec", "execute_game_python", "执行 Python 2.7 代码", True),
@@ -70,6 +72,8 @@ def add_game_commands(commands):
             parser.add_argument("path", type=Path)
         elif command == "result":
             parser.add_argument("request_id")
+        if command in ("exec", "exec-file"):
+            parser.add_argument("--capture-output", action="store_true", help="返回本次代码输出文本和按行数组")
 
     targets = actions.add_parser("perf-targets", help="列出性能采样可用的测试会话和本机游戏")
     targets.set_defaults(game_tool=PERFORMANCE_TARGETS)
@@ -100,8 +104,8 @@ def add_performance_result_options(parser):
     parser.add_argument("--baseline", dest="baseline_id", help="基准函数采样的请求 ID")
 
 
-def call_menu_tool(token, name, arguments):
-    connection = HTTPConnection("127.0.0.1", PORT, timeout=120 if name == "launch_game_test" else 8)
+def call_menu_tool(token, name, arguments, *, port=PORT):
+    connection = HTTPConnection("127.0.0.1", port, timeout=120 if name == "launch_game_test" else 8)
     payload = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                           "params": {"name": name, "arguments": arguments}}).encode("utf-8")
     try:
@@ -132,58 +136,61 @@ def run_game_command(args):
     token = settings.get("token") if isinstance(settings, dict) else None
     if not isinstance(token, str) or not token or not settings.get("enabled", True):
         raise ValueError("请先打开菜单并启用本机 MCP")
+    port = settings.get("port", PORT)
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise ValueError("菜单的 MCP 端口无效，请在连接配置中修改")
+    request = partial(call_menu_tool, token, port=port)
     if args.game_command == "launch":
         options = json.loads(args.world_options.read_text(encoding="utf-8-sig")) if args.world_options else None
         target = {"source": str(args.source.absolute())} if args.source is not None else {"id": args.project}
         arguments = dict(target, addon_ids=args.addon, player=args.player, world_options=options)
         if args.debug is not None:
             arguments["debug"] = args.debug
-        return call_menu_tool(token, "launch_game_test", arguments)
+        return request("launch_game_test", arguments)
     if args.game_command in ("list", "current"):
         name = "list_game_tests" if args.game_command == "list" else "get_current_game_test"
-        return call_menu_tool(token, name, {})
+        return request(name, {})
     arguments = {key: value for key, value in vars(args).items()
                  if key not in ("download", "command", "game_command", "game_tool") and value is not None}
     if args.game_tool in PERFORMANCE_ACTIONS:
-        return run_performance_command(token, args.game_tool, arguments)
+        return run_performance_command(request, args.game_tool, arguments)
     if "session_id" not in arguments:
-        current = call_menu_tool(token, "get_current_game_test", {})
+        current = request("get_current_game_test", {})
         if current is None:
             raise ValueError("没有正在运行的测试，请启动测试或指定 --session")
         arguments["session_id"] = current["session_id"]
     if args.game_command == "exec-file":
         arguments["path"] = str(args.path.absolute())
-    reply = call_menu_tool(token, args.game_tool, arguments)
+    reply = request(args.game_tool, arguments)
     if args.game_command == "result":
         return reply
     deadline = monotonic() + 3
     while isinstance(reply, dict) and reply.get("status") == "submitted" and monotonic() < deadline:
         sleep(0.15)
-        outcome = call_menu_tool(token, "get_game_test_result",
-                                 {"session_id": arguments["session_id"], "request_id": reply["request_id"]})
+        outcome = request("get_game_test_result", {"session_id": arguments["session_id"], "request_id": reply["request_id"]})
         reply.update(outcome)
     return reply
 
 
-def run_performance_command(token, tool, arguments):
+def run_performance_command(request, tool, arguments):
     if tool not in CAPTURES:
-        return call_menu_tool(token, tool, arguments)
+        return request(tool, arguments)
     result_options = {key: arguments.pop(key) for key in ("limit", "query", "baseline_id") if key in arguments}
     limit = result_options.get("limit", 30)
     if not 1 <= limit <= 500:
         raise ValueError("--limit 应为 1–500 的整数")
-    reply = call_menu_tool(token, tool, arguments)
-    request = {"request_id": reply["request_id"]}
+    reply = request(tool, arguments)
+    query = {"request_id": reply["request_id"]}
     deadline = monotonic() + 270
     try:
         while reply["status"] == "running" and monotonic() < deadline:
             sleep(0.35)
-            reply = call_menu_tool(token, PERFORMANCE_RESULT, request)
+            reply = request(PERFORMANCE_RESULT, query)
     except KeyboardInterrupt:
-        call_menu_tool(token, PERFORMANCE_STOP, request)
+        request(PERFORMANCE_STOP, query)
         raise ValueError("已请求停止性能采样") from None
     if reply["status"] == "running":
-        raise ValueError(f"等待采样超时，可用 game perf-result {request['request_id']} 查询")
+        raise ValueError(f"等待采样超时，可用 game perf-result {query['request_id']} 查询")
     if reply["status"] == "completed" and result_options:
-        return call_menu_tool(token, PERFORMANCE_RESULT, {**request, **result_options})
+        return request(PERFORMANCE_RESULT, {**query, **result_options})
     return reply

@@ -2,8 +2,8 @@
 
 import json
 import re
-import tkinter as tk
-from tkinter import ttk
+from bedrock_ui.qt_api import ui as widgets
+from bedrock_ui.qt_api import themed
 
 from bedrock_ui.syntax_text import SyntaxText
 from bedrock_ui.widgets import dropdown, text_input
@@ -99,14 +99,13 @@ class LobbyConfigWindow:
         self.dialog = EditorWindow(parent, title)
         self.submit = submit
         self.actions = []
-        self.panel = tk.Frame(self.dialog, bg=BACKGROUND, padx=22, pady=14)
+        self.panel = widgets.Frame(self.dialog, bg=BACKGROUND, padx=22, pady=14)
         self.panel.pack(fill="both", expand=True)
         label(self.panel, title, size=19, bold=True).pack(anchor="w")
         label(self.panel, f"{work_name} · {item_id}", color=MUTED).pack(anchor="w", pady=(4, 12))
-        self.footer = tk.Frame(self.panel, bg=BACKGROUND)
+        self.footer = widgets.Frame(self.panel, bg=BACKGROUND)
         self.footer.pack(side="bottom", fill="x", pady=(10, 0))
         button(self.footer, "返回作品管理", self.dialog.dismiss, quiet=True).pack(side="left")
-        button(self.footer, "切换全屏", self.dialog.toggle_fullscreen, quiet=True).pack(side="left", padx=8)
         self.status = label(self.panel, "", color=MUTED, wraplength=780)
         self.status.pack(side="bottom", fill="x", pady=(8, 0))
         self.status.configure(anchor="w")
@@ -140,7 +139,7 @@ class LobbyOperationsWindow(LobbyConfigWindow):
         self.fields = {}
         history = [row for row in item.get("lobby_config_op_log") or () if isinstance(row, dict)]
         self.history = history or [{}]
-        bar = tk.Frame(self.panel, bg=SURFACE, padx=9, pady=7)
+        bar = widgets.Frame(self.panel, bg=SURFACE, padx=9, pady=7)
         bar.pack(fill="x", pady=(0, 8))
         label(bar, "配置说明", bg=SURFACE).pack(side="left", padx=(0, 8))
         self.note = text_input(bar, style="Portal.TEntry")
@@ -152,19 +151,19 @@ class LobbyOperationsWindow(LobbyConfigWindow):
             self.version.current(0)
             self.version.pack(side="left", padx=8)
             button(bar, "载入历史配置", lambda: self.load_version(self.version.current())).pack(side="left")
-        columns = tk.Frame(self.panel, bg=BACKGROUND)
+        columns = widgets.Frame(self.panel, bg=BACKGROUND)
         columns.pack(fill="both", expand=True)
         columns.columnconfigure((0, 1), weight=1, uniform="environments")
         columns.rowconfigure(0, weight=1)
         for column, (key, title) in enumerate(ENVIRONMENTS.items()):
-            area = tk.Frame(columns, bg=SURFACE, padx=9, pady=7)
+            area = widgets.Frame(columns, bg=SURFACE, padx=9, pady=7)
             area.grid(row=0, column=column, sticky="nsew", padx=(0, 5) if column == 0 else (5, 0))
             label(area, title, bg=SURFACE, bold=True).pack(anchor="w", pady=(0, 6))
             editor = SyntaxText(area, language="json", width=1, height=1, wrap="none", undo=True, bg=FIELD, fg=TEXT,
                              insertbackground=TEXT, borderwidth=0, highlightthickness=0,
                              padx=8, pady=7, font=("Cascadia Mono", 11))
-            vertical = ttk.Scrollbar(area, orient="vertical", command=editor.yview)
-            horizontal = ttk.Scrollbar(area, orient="horizontal", command=editor.xview)
+            vertical = themed.Scrollbar(area, orient="vertical", command=editor.yview)
+            horizontal = themed.Scrollbar(area, orient="horizontal", command=editor.xview)
             horizontal.pack(side="bottom", fill="x")
             vertical.pack(side="right", fill="y")
             editor.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
@@ -250,17 +249,17 @@ class LobbySortWindow(LobbyConfigWindow):
         stored = item.get("lobby_sort_key")
         self.keys = {environment: list((stored or {}).get(environment) or ()) if isinstance(stored, dict) else []
                      for environment in ENVIRONMENTS}
-        columns = tk.Frame(self.panel, bg=BACKGROUND)
+        columns = widgets.Frame(self.panel, bg=BACKGROUND)
         columns.pack(fill="both", expand=True)
         columns.columnconfigure((0, 1), weight=1, uniform="environments")
         columns.rowconfigure(0, weight=1)
         self.tables = {}
         self.inputs = {}
         for column, (environment, title) in enumerate(ENVIRONMENTS.items()):
-            area = tk.Frame(columns, bg=SURFACE, padx=9, pady=8)
+            area = widgets.Frame(columns, bg=SURFACE, padx=9, pady=8)
             area.grid(row=0, column=column, sticky="nsew", padx=(0, 5) if column == 0 else (5, 0))
             label(area, title, bg=SURFACE, bold=True).pack(anchor="w", pady=(0, 6))
-            controls = tk.Frame(area, bg=SURFACE)
+            controls = widgets.Frame(area, bg=SURFACE)
             controls.pack(side="bottom", fill="x", pady=(8, 0))
             entry = self.inputs[environment] = text_input(controls, style="Portal.TEntry", width=16)
             entry.pack(side="left", fill="x", expand=True)
@@ -270,11 +269,11 @@ class LobbySortWindow(LobbyConfigWindow):
             add.pack(side="left", padx=5)
             remove.pack(side="left")
             self.actions.extend((add, remove))
-            table = self.tables[environment] = ttk.Treeview(area, columns=("key",), show="headings",
+            table = self.tables[environment] = themed.Treeview(area, columns=("key",), show="headings",
                                                             selectmode="browse", style="Portal.Treeview")
             table.heading("key", text="数据键", anchor="w")
             table.column("key", anchor="w")
-            scrollbar = ttk.Scrollbar(area, orient="vertical", command=table.yview)
+            scrollbar = themed.Scrollbar(area, orient="vertical", command=table.yview)
             scrollbar.pack(side="right", fill="y")
             table.configure(yscrollcommand=scrollbar.set)
             table.pack(fill="both", expand=True)

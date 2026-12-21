@@ -1,4 +1,4 @@
-"使用 Tk 事件调度播放短时控件动画。"
+"通过 Qt 事件循环播放短时控件动画。"
 from time import monotonic
 
 

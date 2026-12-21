@@ -3,8 +3,8 @@ import json
 from pathlib import Path
 import re
 from tempfile import TemporaryDirectory
-import tkinter as tk
-from tkinter import ttk
+from bedrock_ui.qt_api import ui as widgets
+from bedrock_ui.qt_api import themed
 from zipfile import is_zipfile
 
 from PIL import Image
@@ -63,20 +63,20 @@ class CommandForm:
         specs = self.specs
         for widget in self.panel.winfo_children():
             widget.destroy()
-        selector = ttk.Frame(self.panel)
+        selector = themed.Frame(self.panel)
         selector.pack(fill="x", pady=(0, 10))
         available = [command for commands in SECTIONS.values() for command in commands if command in specs]
         self.labels = {specs[command]["description"].split("，")[0]: command
                        for command in available}
-        self.section = ttk.Combobox(selector, values=tuple(SECTIONS), state="readonly", width=10, style="Portal.TCombobox")
+        self.section = themed.Combobox(selector, values=tuple(SECTIONS), state="readonly", width=10, style="Portal.TCombobox")
         self.section.pack(side="left")
         self.section.bind("<<ComboboxSelected>>", self.change_section)
-        self.command = ttk.Combobox(selector, state="readonly", style="Portal.TCombobox")
+        self.command = themed.Combobox(selector, state="readonly", style="Portal.TCombobox")
         self.command.pack(side="left", fill="x", expand=True, padx=8)
         self.command.bind("<<ComboboxSelected>>", self.change_command)
         self.run = button(selector, "执行查询", self.execute, primary=True)
         self.run.pack(side="right")
-        self.fields = ttk.Frame(self.panel)
+        self.fields = themed.Frame(self.panel)
         self.fields.pack(fill="both", expand=True)
         self.fields.columnconfigure((1, 3), weight=1)
         self.section.current(0)
@@ -120,17 +120,17 @@ class CommandForm:
             row, side = divmod(index, 2)
             col = 2 * side
             label = OPTION_NAMES.get(name, name) + (" *" if required else "")
-            ttk.Label(self.fields, text=label).grid(row=row, column=col, sticky="w", padx=(0, 7), pady=4)
+            themed.Label(self.fields, text=label).grid(row=row, column=col, sticky="w", padx=(0, 7), pady=4)
             kind = info.get("type")
             value = info.get("default", "")
             if kind == "boolean":
-                var = tk.BooleanVar(self.fields, value=value is True)
-                widget = ttk.Checkbutton(self.fields, variable=var, text=info.get("help", "启用"))
+                var = widgets.BooleanVar(self.fields, value=value is True)
+                widget = themed.Checkbutton(self.fields, variable=var, text=info.get("help", "启用"))
             else:
-                var = tk.StringVar(self.fields, value=value if isinstance(value, str) else "")
+                var = widgets.StringVar(self.fields, value=value if isinstance(value, str) else "")
                 options = info.get("allowed")
-                widget = (ttk.Combobox(self.fields, values=("", *options), state="readonly", textvariable=var, style="Portal.TCombobox")
-                          if options else ttk.Entry(self.fields, textvariable=var, style="Portal.TEntry"))
+                widget = (themed.Combobox(self.fields, values=("", *options), state="readonly", textvariable=var, style="Portal.TCombobox")
+                          if options else themed.Entry(self.fields, textvariable=var, style="Portal.TEntry"))
             widget.grid(row=row, column=col + 1, sticky="ew", padx=(0, 12), pady=4)
             if positional:
                 self.arguments.append((var, required))
@@ -167,7 +167,7 @@ class CommandForm:
                       timeout=600 if command in ("media upload", "jobs resume") else 60)
 
 
-class EditorWindow(tk.Toplevel):
+class EditorWindow(widgets.Toplevel):
     def __init__(self, parent, title):
         super().__init__(parent)
         self.withdraw()
@@ -175,7 +175,7 @@ class EditorWindow(tk.Toplevel):
         self.configure(bg=BACKGROUND)
         self.protocol("WM_DELETE_WINDOW", self.dismiss)
         self.bind("<Escape>", lambda _: self.dismiss())
-        self.bind("<F11>", self.toggle_fullscreen)
+        self.bind("<F11>", self.toggle_maximized)
         self.bind("<FocusIn>", self.restore_grab)
 
     def restore_grab(self, event=None):
@@ -183,8 +183,10 @@ class EditorWindow(tk.Toplevel):
             self.grab_set()
 
     def show(self):
-        self.attributes("-fullscreen", True)
-        self.deiconify()
+        area = self.screen().availableGeometry()
+        self.resize(min(1200, area.width()), min(800, area.height()))
+        self.move(area.center() - self.rect().center())
+        self.showMaximized()
         self.after_idle(self.focus_when_shown)
 
     def focus_when_shown(self):
@@ -192,8 +194,8 @@ class EditorWindow(tk.Toplevel):
             self.restore_grab()
             self.focus_set()
 
-    def toggle_fullscreen(self, event=None):
-        self.attributes("-fullscreen", not self.attributes("-fullscreen"))
+    def toggle_maximized(self, event=None):
+        self.showNormal() if self.isMaximized() else self.showMaximized()
 
     def dismiss(self, completed=None):
         self.grab_release()
@@ -219,12 +221,12 @@ def choice_labels(entries, fallback=None):
 
 def choose_resource(parent, title, command, submit, selected):
     dialog, panel = read_panel(parent, title, size=(640, 450))
-    toolbar = tk.Frame(panel, bg=BACKGROUND)
+    toolbar = widgets.Frame(panel, bg=BACKGROUND)
     toolbar.pack(fill="x", pady=(0, 8))
     label(toolbar, "名称或编号", color=MUTED).pack(side="left")
-    query = ttk.Entry(toolbar, style="Portal.TEntry")
+    query = themed.Entry(toolbar, style="Portal.TEntry")
     query.pack(side="left", fill="x", expand=True, padx=8)
-    footer = tk.Frame(panel, bg=BACKGROUND)
+    footer = widgets.Frame(panel, bg=BACKGROUND)
     footer.pack(side="bottom", fill="x", pady=(8, 0))
     status = label(footer, color=MUTED)
     status.pack(side="left", fill="x", expand=True)
@@ -285,27 +287,27 @@ class ResourceAttributes:
         entries = ((*groups.get("1", ()), *groups.get("2", ())) if category == "pe"
                    else (options.get("tag") or {}).get("comp", ()))
         self.labels = choice_labels(entries)
-        rows = tk.Frame(panel, bg=SURFACE)
+        rows = widgets.Frame(panel, bg=SURFACE)
         rows.pack(fill="x")
         rows.columnconfigure((0, 1), weight=1, uniform="attributes")
-        tags = tk.Frame(rows, bg=SURFACE)
+        tags = widgets.Frame(rows, bg=SURFACE)
         tags.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
         label(tags, "平台标签", color=MUTED).pack(fill="x", pady=(0, 4))
         self.listbox = self.list_panel(tags, 5, multiple=True)
         if category == "pe":
-            tag_actions = tk.Frame(tags, bg=SURFACE)
+            tag_actions = widgets.Frame(tags, bg=SURFACE)
             tag_actions.pack(fill="x", pady=(8, 4))
-            self.tag_entry = ttk.Entry(tag_actions, style="Portal.TEntry", width=12)
+            self.tag_entry = themed.Entry(tag_actions, style="Portal.TEntry", width=12)
             self.tag_entry.pack(side="left", fill="x", expand=True)
             self.tag_entry.bind("<Return>", lambda _: self.add_tag())
             button(tag_actions, "添加自定义标签", self.add_tag, quiet=True).pack(side="left", padx=5)
             button(tag_actions, "移除", self.remove_tag, quiet=True).pack(side="left")
             self.custom_list = self.list_panel(tags, 4)
-        links = tk.Frame(rows, bg=SURFACE)
+        links = widgets.Frame(rows, bg=SURFACE)
         links.grid(row=0, column=1, sticky="nsew")
         label(links, "前置模组", color=MUTED).pack(fill="x", pady=(0, 4))
         self.requirement_list = self.list_panel(links, 5)
-        controls = tk.Frame(links, bg=SURFACE)
+        controls = widgets.Frame(links, bg=SURFACE)
         controls.pack(fill="x", pady=(8, 0))
         if submit is not None:
             button(controls, "查找前置模组…", self.find_requirement, quiet=True).pack(side="left")
@@ -316,13 +318,13 @@ class ResourceAttributes:
 
     @staticmethod
     def list_panel(parent, height, multiple=False):
-        holder = tk.Frame(parent, bg=SURFACE)
+        holder = widgets.Frame(parent, bg=SURFACE)
         holder.pack(fill="x")
-        listing = tk.Listbox(holder, height=height, bg=FIELD, fg=TEXT, selectmode="multiple" if multiple else "browse",
+        listing = widgets.Listbox(holder, height=height, bg=FIELD, fg=TEXT, selectmode="multiple" if multiple else "browse",
                              exportselection=False, highlightthickness=1, highlightbackground=LINE,
                              activestyle="none", font=("Microsoft YaHei UI", 10))
         listing.pack(side="left", fill="both", expand=True)
-        scrollbar = ttk.Scrollbar(holder, command=listing.yview)
+        scrollbar = themed.Scrollbar(holder, command=listing.yview)
         scrollbar.pack(side="right", fill="y")
         listing.configure(yscrollcommand=scrollbar.set)
         return listing
@@ -413,17 +415,17 @@ class DlcSection:
     def __init__(self, panel, item_id, values, submit):
         self.panel, self.item_id, self.submit = panel, item_id, submit
         self.locked_role = (values or {}).get("dlc_type")
-        self.enabled = tk.BooleanVar(panel)
-        toolbar = tk.Frame(panel, bg=SURFACE)
+        self.enabled = widgets.BooleanVar(panel)
+        toolbar = widgets.Frame(panel, bg=SURFACE)
         toolbar.pack(fill="x", pady=(0, 7))
-        ttk.Checkbutton(toolbar, text="启用主包 / 副包关联", variable=self.enabled,
+        themed.Checkbutton(toolbar, text="启用主包 / 副包关联", variable=self.enabled,
                         command=self.update_controls).pack(side="left")
         label(toolbar, "本作品角色", color=MUTED).pack(side="left", padx=(12, 4))
-        self.role = ttk.Combobox(toolbar, values=tuple(self.roles), state="readonly", width=8, style="Portal.TCombobox")
+        self.role = themed.Combobox(toolbar, values=tuple(self.roles), state="readonly", width=8, style="Portal.TCombobox")
         self.role.pack(side="left")
         self.role.bind("<<ComboboxSelected>>", self.change_role)
         self.listing = ResourceAttributes.list_panel(panel, 4)
-        controls = tk.Frame(panel, bg=SURFACE)
+        controls = widgets.Frame(panel, bg=SURFACE)
         controls.pack(fill="x", pady=(7, 0))
         self.add = button(controls, "选择关联作品…", self.search, quiet=True)
         self.add.pack(side="left")
@@ -547,11 +549,11 @@ class WorkEditor:
         self.removed_packages = set()
         dialog = EditorWindow(parent, "查看作品" if read_only else "编辑作品" if item_id else "发布新资源")
         self.dialog = dialog
-        panel = tk.Frame(dialog, padx=24, pady=16, bg=BACKGROUND)
+        panel = widgets.Frame(dialog, padx=24, pady=16, bg=BACKGROUND)
         panel.pack(fill="both", expand=True)
-        top = tk.Frame(panel, bg=BACKGROUND)
+        top = widgets.Frame(panel, bg=BACKGROUND)
         top.pack(fill="x", pady=(0, 12))
-        title = tk.Frame(top, bg=BACKGROUND)
+        title = widgets.Frame(top, bg=BACKGROUND)
         title.pack(side="left", fill="x", expand=True)
         label(title, plain_text(values.get("item_name") or values.get("name") or values.get("title"))
               or ("查看作品" if read_only else "编辑作品" if item_id else "新建作品"),
@@ -564,12 +566,12 @@ class WorkEditor:
             self.edit_button = button(top, "编辑作品", self.begin_edit, primary=True)
             self.edit_button.pack(side="right", padx=(12, 0))
 
-        footer = tk.Frame(panel, bg=BACKGROUND)
+        footer = widgets.Frame(panel, bg=BACKGROUND)
         footer.pack(side="bottom", fill="x", pady=(10, 0))
         button(footer, "返回作品管理", dialog.dismiss, quiet=True).pack(side="left")
-        button(footer, "切换全屏", dialog.toggle_fullscreen, quiet=True).pack(side="left", padx=8)
+        button(footer, "切换最大化", dialog.toggle_maximized, quiet=True).pack(side="left", padx=8)
         self.save_buttons = []
-        self.save_bar = tk.Frame(footer, bg=BACKGROUND)
+        self.save_bar = widgets.Frame(footer, bg=BACKGROUND)
         if not read_only:
             self.save_bar.pack(side="right")
         for title, operation in (("保存并提审", "review"), ("保存平台草稿", "save"),
@@ -581,7 +583,7 @@ class WorkEditor:
         scroller = ScrollPanel(panel)
         scroller.pack(fill="both", expand=True)
 
-        shortcuts = tk.Frame(panel, bg=BACKGROUND)
+        shortcuts = widgets.Frame(panel, bg=BACKGROUND)
         shortcuts.pack(fill="x", before=scroller, pady=(0, 8))
         self.sections = {}
         self.section_buttons = {}
@@ -603,26 +605,26 @@ class WorkEditor:
         self.show_section = show_section
 
         def section(title):
-            card = tk.Frame(scroller.body, bg=SURFACE, padx=14, pady=10)
+            card = widgets.Frame(scroller.body, bg=SURFACE, padx=14, pady=10)
             self.sections[title] = card
             label(card, title, size=13, bold=True).pack(fill="x", pady=(0, 8))
             shortcut = button(shortcuts, title, lambda: show_section(title), quiet=True)
             shortcut.pack(side="left", padx=(0, 5))
             self.section_buttons[title] = shortcut
-            fields = tk.Frame(card, bg=SURFACE)
+            fields = widgets.Frame(card, bg=SURFACE)
             fields.pack(fill="x")
             fields.columnconfigure((0, 1), weight=1, uniform="editor")
             return fields
 
         def field(where, key, title, row, column=0, span=1, choices=None):
-            block = tk.Frame(where, bg=SURFACE)
+            block = widgets.Frame(where, bg=SURFACE)
             block.grid(row=row, column=column, columnspan=span, sticky="ew", padx=(0, 9), pady=(0, 7))
             label(block, title, size=9, color=MUTED, bold=True).pack(fill="x", pady=(0, 4))
-            var = tk.StringVar(block, value=self.field_text(values.get(key)))
+            var = widgets.StringVar(block, value=self.field_text(values.get(key)))
             self.fields[key] = var
             if choices is not None:
                 self.choices[key] = choices
-                widget = ttk.Combobox(block, style="Portal.TCombobox", textvariable=var,
+                widget = themed.Combobox(block, style="Portal.TCombobox", textvariable=var,
                                       values=("", *choices), state="readonly" if choices else "normal")
                 self.set_field(key, values.get(key))
             else:
@@ -632,7 +634,7 @@ class WorkEditor:
 
         def text_field(where, key, title, lines):
             label(where, title, color=MUTED).pack(fill="x", pady=(0, 4))
-            entry = tk.Text(where, height=lines, bg=FIELD, fg=TEXT, wrap="word", insertbackground=TEXT,
+            entry = widgets.Text(where, height=lines, bg=FIELD, fg=TEXT, wrap="word", insertbackground=TEXT,
                             highlightthickness=1, highlightbackground=LINE, padx=8, pady=5,
                             font=("Microsoft YaHei UI", 10), undo=True)
             entry.pack(fill="x", pady=(0, 8))
@@ -658,8 +660,8 @@ class WorkEditor:
         else:
             field(basic, "available_scope", "运行范围", 2, choices=choice_labels(self.options.get("available_scope"),
                                                                                   values.get("available_scope")))
-        self.original = tk.BooleanVar(basic, value=values.get("is_original") is True)
-        ttk.Checkbutton(basic, text="原创作品", variable=self.original).grid(
+        self.original = widgets.BooleanVar(basic, value=values.get("is_original") is True)
+        themed.Checkbutton(basic, text="原创作品", variable=self.original).grid(
             row=3, column=0, sticky="w")
 
         release = section("版本与定价")
@@ -717,7 +719,7 @@ class WorkEditor:
             self.dlc = DlcSection(section("DLC 主副包"), item_id, values.get("dlc_info"), submit)
 
         packages = section("包体管理")
-        package_actions = tk.Frame(packages, bg=SURFACE)
+        package_actions = widgets.Frame(packages, bg=SURFACE)
         package_actions.pack(fill="x", pady=(0, 8))
         for title, action in (("添加包体…", self.add_packages),
                               ("替换选中…", lambda: self.add_packages(replace_selected=True)),
@@ -727,7 +729,7 @@ class WorkEditor:
         label(packages, "选择文件后，用「保存平台草稿」上传。替换包体由平台上传流程提升版本。",
               color=MUTED).pack(fill="x", pady=(6, 2))
         if category == "pe":
-            bar = tk.Frame(packages, bg=SURFACE)
+            bar = widgets.Frame(packages, bg=SURFACE)
             bar.pack(fill="x")
             switches = [("反作弊", "anti_cheat_enable"), ("兼容旧版本", "version_compatible_enable"),
                         ("资源加密", "force_encrypt"), ("允许搜索", "searchable")]
@@ -735,12 +737,12 @@ class WorkEditor:
                 switches.append(("向玩家推送更新", "item_update_push"))
             for title, key in switches:
                 current = values.get(key, key in ("searchable", "item_update_push"))
-                value = tk.BooleanVar(bar, value=current in (True, 1, "true"))
+                value = widgets.BooleanVar(bar, value=current in (True, 1, "true"))
                 self.switches[key] = value
                 toggle(bar, title, value).pack(side="left", padx=(0, 14))
 
         assets = section(self.media_tab)
-        actions = tk.Frame(assets, bg=SURFACE)
+        actions = widgets.Frame(assets, bg=SURFACE)
         actions.pack(fill="x", pady=(0, 6))
         for title, command in (("添加展示图…", self.add_image), ("添加详情图…", self.add_description_images),
                                ("其他素材…", self.add_extra_asset), ("导入清单…", self.import_manifest)):
@@ -760,11 +762,11 @@ class WorkEditor:
 
     def lock_view(self, parent):
         for widget in parent.winfo_children():
-            if isinstance(widget, (ttk.Entry, tk.Entry, tk.Text, tk.Listbox, tk.Checkbutton,
-                                   ttk.Checkbutton, ttk.Button, tk.Button)):
+            if isinstance(widget, (themed.Entry, widgets.Entry, widgets.Text, widgets.Listbox, widgets.Checkbutton,
+                                   themed.Checkbutton, themed.Button, widgets.Button)):
                 self.view_widgets.append((widget, str(widget.cget("state"))))
-                state = "readonly" if isinstance(widget, (ttk.Entry, tk.Entry)) and not isinstance(
-                    widget, ttk.Combobox) else "disabled"
+                state = "readonly" if isinstance(widget, (themed.Entry, widgets.Entry)) and not isinstance(
+                    widget, themed.Combobox) else "disabled"
                 widget.configure(state=state)
             self.lock_view(widget)
 
@@ -925,7 +927,7 @@ class WorkEditor:
             return
         dialog = CenteredDialog(self.dialog, "选择展示位置")
         dialog.geometry("420x160")
-        panel = tk.Frame(dialog, bg=SURFACE, padx=15, pady=10)
+        panel = widgets.Frame(dialog, bg=SURFACE, padx=15, pady=10)
         panel.pack(fill="both", expand=True)
         picker = dropdown(panel, values=tuple(channels), style="Portal.TCombobox")
         picker.current(0)
@@ -941,7 +943,7 @@ class WorkEditor:
     def open_image(self, title, source):
         dialog, panel = read_panel(self.dialog, title, size=(920, 670))
         label(panel, title, size=14, bold=True).pack(fill="x", pady=(0, 8))
-        footer = tk.Frame(panel, bg=BACKGROUND)
+        footer = widgets.Frame(panel, bg=BACKGROUND)
         footer.pack(side="bottom", fill="x", pady=(6, 0))
         status = label(footer, color=MUTED, wraplength=420)
         status.pack(side="left", fill="x", expand=True)
@@ -1019,7 +1021,7 @@ class WorkEditor:
                 source = Path(pending)
                 if not source.is_absolute() and self.manifest_dir:
                     source = self.manifest_dir / source
-            card = tk.Frame(self.image_grid, bg=FIELD, padx=8, pady=6)
+            card = widgets.Frame(self.image_grid, bg=FIELD, padx=8, pady=6)
             self.image_grid.place_tile(card, index)
             label(card, title, bold=True).pack(fill="x")
             preview = ImagePreview(card, width=360, height=143, bg=BACKGROUND, color=MUTED, fallback="暂无图片")
@@ -1029,7 +1031,7 @@ class WorkEditor:
             if source:
                 preview.configure(cursor="hand2")
                 preview.bind("<Button-1>", lambda event, title=title, source=source: self.open_image(title, source))
-            controls = tk.Frame(card, bg=FIELD)
+            controls = widgets.Frame(card, bg=FIELD)
             controls.pack(fill="x")
             dimensions = f"{rule['width']} × {rule['height']}" if rule.get("width") and rule.get("height") else ""
             status = "待上传" if pending else "平台已保存" if saved.get(channel) else ""
@@ -1050,10 +1052,10 @@ class WorkEditor:
     def add_extra_asset(self):
         dialog = CenteredDialog(self.dialog, "选择素材类型")
         dialog.geometry("330x155")
-        panel = ttk.Frame(dialog, padding=10)
+        panel = themed.Frame(dialog, padding=10)
         panel.pack(fill="both", expand=True)
         types = {"介绍视频": "video", "视频封面": "cover", "原创证明": "proof", "推广横幅": "banner"}
-        picker = ttk.Combobox(panel, values=tuple(types), state="readonly")
+        picker = themed.Combobox(panel, values=tuple(types), state="readonly")
         picker.pack(fill="x")
         picker.current(0)
 
@@ -1071,7 +1073,7 @@ class WorkEditor:
             key = types[picker.get()]
             dialog.dismiss(lambda: browse(key))
 
-        ttk.Button(panel, text="选择文件…", command=choose).pack(side="right", pady=(8, 0))
+        themed.Button(panel, text="选择文件…", command=choose).pack(side="right", pady=(8, 0))
         dialog.show()
 
     def update_assets(self):

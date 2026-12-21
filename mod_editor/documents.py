@@ -16,18 +16,24 @@ TYPES = {
     "blocks": "方块", "netease_blocks": "方块", "custombooks": "书本", "netease_commands": "自定义命令",
     "netease_effects": "状态效果", "netease_tab": "物品分页", "recipes": "配方", "netease_recipes": "配方",
     "trading": "交易表", "loot_tables": "掉落表", "spawn_rules": "生成规则", "dimensions": "维度",
-    "netease_dimension": "维度", "biomes": "生物群系", "netease_biomes": "生物群系",
-    "features": "地物特征", "netease_features": "地物特征", "feature_rules": "地物特征", "netease_feature_rules": "地物特征",
+    "netease_dimension": "自定义维度", "biomes": "生物群系", "netease_biomes": "生物群系",
+    "netease_group": "物品分组", "netease_large_feature_pools": "结构池",
+    "netease_large_feature_rules": "大型特征生成",
+    "features": "地物特征", "netease_features": "地物特征", "feature_rules": "地物生成规则", "netease_feature_rules": "地物生成规则",
     "attachables": "附着物", "animations": "动画", "animation_controllers": "动画控制器",
     "render_controllers": "渲染控制器", "models": "模型", "textures": "贴图配置", "ui": "界面", "modconfigs": "ModAPI 配置",
     "sounds": "声音", "sounds.json": "声音", "particles": "粒子", "customachievements": "成就", "netease_enchants": "附魔",
 }
 PYTHON = "Python 脚本"
+CHINESE_LANGUAGE = "中文语言文件"
+MUSIC = "音乐"
+VANILLA_DIMENSIONS = ("overworld", "nether", "the end")
 UI_DEFINITION_STEMS = {"_ui_defs", "ui_defs"}
 UI_CONFIG_STEMS = UI_DEFINITION_STEMS | {"_global_variables"}
 TEXT_KINDS = {".mcfunction": "函数", ".lang": "语言文件", ".molang": "Molang 脚本",
               ".vsh": "着色器", ".fsh": "着色器", ".glsl": "着色器", ".hlsl": "着色器"}
-CATEGORIES = (*dict.fromkeys(TYPES.values()), "界面配置", PYTHON, "其他 JSON")
+CATEGORIES = (*dict.fromkeys(TYPES.values()), MUSIC, CHINESE_LANGUAGE, "界面配置", PYTHON, "其他 JSON")
+CONFIG_LABELS = {"生成规则": "实体生成规则", "地物特征": "特征", "地物生成规则": "特征生成", "声音": "音效"}
 MAX_SIZE = 4 * 1024 * 1024
 JSON_LEX = re.compile(r'"(?:\\.|[^"\\])*"|//[^\r\n]*|/\*.*?\*/|[{}\[\],:]|[^\s"{}\[\],:/]+', re.S)
 IDENTIFIER = re.compile(r"[a-zA-Z0-9_.-]+:[a-zA-Z0-9_./-]+\Z")
@@ -108,6 +114,9 @@ RESOURCE = "resource_packs"
 EXTRA_FOLDERS = {
     "配方": ("netease_recipes", BEHAVIOR), "交易表": ("trading", BEHAVIOR), "掉落表": ("loot_tables", BEHAVIOR),
     "生成规则": ("spawn_rules", BEHAVIOR), "维度": ("netease_dimension", BEHAVIOR),
+    "自定义维度": ("netease_dimension", BEHAVIOR), "物品分组": ("netease_group", BEHAVIOR),
+    "结构池": ("netease_large_feature_pools", BEHAVIOR),
+    "大型特征生成": ("netease_large_feature_rules", BEHAVIOR), MUSIC: ("sounds", RESOURCE),
     "生物群系": ("netease_biomes", BEHAVIOR), "地物特征": ("netease_features", BEHAVIOR),
     "地物生成规则": ("netease_feature_rules", BEHAVIOR), "附着物": ("attachables", RESOURCE),
     "动画": ("animations", RESOURCE), "动画控制器": ("animation_controllers", RESOURCE),
@@ -119,13 +128,17 @@ EXTRA_FOLDERS = {
     "其他 JSON": ("", RESOURCE),
 }
 BOTH_PACKS = {"动画", "动画控制器", "ModAPI 配置", "附魔", "其他 JSON", PYTHON}
-NEW_OPTIONS = (*NEW_TYPES, *EXTRA_FOLDERS)
+NEW_OPTIONS = tuple(dict.fromkeys((
+    "实体", "物品", "方块", "配方", "交易表", "掉落表", "生成规则", "维度", "生物群系", "地物特征", "地物生成规则",
+    "附魔", "状态效果", "物品分页", "物品分组", "声音", MUSIC, "自定义维度", "成就", "书本", "结构池", "大型特征生成",
+    "自定义命令", CHINESE_LANGUAGE, *NEW_TYPES, *EXTRA_FOLDERS,
+)))
 FIXED_NAMES = {"贴图配置": "item_texture", "方块贴图表": "terrain_texture", "界面配置": "_ui_defs",
-               "界面全局变量": "_global_variables"}
+               "界面全局变量": "_global_variables", MUSIC: "music_definitions", CHINESE_LANGUAGE: "zh_CN"}
 
 
 def creation_sides(kind):
-    if kind == "声音":
+    if kind in ("声音", CHINESE_LANGUAGE):
         return (RESOURCE,)
     if kind in BOTH_PACKS:
         return (BEHAVIOR, RESOURCE)
@@ -134,6 +147,10 @@ def creation_sides(kind):
 
 def extra_configuration(project, pack, kind, name, side):
     folder, _ = EXTRA_FOLDERS[kind]
+    if kind == "维度" and name in (*VANILLA_DIMENSIONS, "the_end"):
+        name = name.replace("_", " ")
+        path = pack / folder / (name + ".json")
+        return path, kind, name, {"format_version": "1.14.0", "netease:dimension_info": {"components": {}}}
     if kind == "生物群系":
         match = re.fullmatch(r"(dm[0-9]{1,10})/([a-z0-9_]+)", name)
         if not match:
@@ -149,11 +166,19 @@ def extra_configuration(project, pack, kind, name, side):
     filename = f"{namespace}_{leaf}" if namespace else leaf
     if os.path.isreserved(filename):
         raise ValueError("文件名是 Windows 保留名称")
-    needs_identifier = {"配方", "生成规则", "地物特征", "地物生成规则", "附着物", "粒子", "附魔"}
+    needs_identifier = {"配方", "生成规则", "地物特征", "地物生成规则", "附着物", "粒子", "附魔", "结构池", "大型特征生成"}
     if kind in needs_identifier and not namespace:
         raise ValueError("请输入完整标识符，例如 ha:example")
-    if kind == "维度" and (not re.fullmatch(r"dm[0-9]{2,10}", name) or not 22 <= int(name[2:]) <= 2147483647):
-        raise ValueError("请输入 dm 开头的自定义维度文件名，例如 dm22")
+    if kind == "维度":
+        if name in ("minecraft:overworld", "minecraft:nether", "minecraft:the_end"):
+            path = pack / "dimensions" / (leaf + ".json")
+            data = {"format_version": "1.18.0", "minecraft:dimension": {"description": {"identifier": name},
+                                                                        "components": {}}}
+            return path, kind, name, data
+        raise ValueError("请输入 overworld、nether 或 the_end")
+    if kind == "自定义维度" and (not re.fullmatch(r"dm[0-9]{1,10}", name) or
+                             int(name[2:]) not in range(3, 21) and not 22 <= int(name[2:]) <= 2147483647):
+        raise ValueError("请输入 dm3 至 dm20，或 dm22 至 dm2147483647")
     stem = f"{namespace}.{leaf}" if namespace else leaf
     description = {"identifier": name}
     templates = {
@@ -166,7 +191,15 @@ def extra_configuration(project, pack, kind, name, side):
         "生成规则": {"format_version": "1.8.0", "minecraft:spawn_rules": {
             "description": description | {"population_control": "animal"},
             "conditions": [{"minecraft:spawns_on_surface": {}}]}},
-        "维度": {"format_version": "1.14.0", "netease:dimension_info": {"components": {}}},
+        "自定义维度": {"format_version": "1.14.0", "netease:dimension_info": {"components": {}}},
+        "物品分组": {"groups": [{"group_name": leaf, "icon": "", "list": []}]},
+        "结构池": {"format_version": "1.18.0", "netease:large_feature_pool": {
+            "description": description, "pool": [], "end_pool": "minecraft:empty"}},
+        "大型特征生成": {"format_version": "1.14.0", "netease:large_feature_rules": {
+            "description": description | {"place_pool": name}, "allowed_biomes": ["plains"],
+            "town_spacing": 32, "min_town_separation": 8, "max_depth": 3, "height": "variable.height",
+            "ignore_fit_in_context": False, "center_pool_rotation": [0, 90, 180, 270]}},
+        MUSIC: {"creative": {"event_name": "music.game.creative", "min_delay": 60, "max_delay": 180}},
         "生物群系": {"format_version": "1.14.0", "minecraft:biome": {
             "description": {"identifier": f"{Path(folder).name}_{leaf}", "inherits": leaf}, "components": {}}},
         "地物特征": {"format_version": "1.14.0", "minecraft:single_block_feature": {
@@ -220,6 +253,14 @@ def new_configuration(project, pack, kind, name, side=BEHAVIOR):
     "为所选模组包生成待保存的配置。"
     if side not in creation_sides(kind):
         raise ValueError("这个配置类型与模组包类型不匹配")
+    if kind == "维度" and re.fullmatch(r"dm[0-9]+", name):
+        kind = "自定义维度"
+    if kind == CHINESE_LANGUAGE:
+        path = pack / "texts" / "zh_CN.lang"
+        _check_target(project, path)
+        if path.exists():
+            raise ValueError("zh_CN.lang 已存在，请打开现有文件进行编辑")
+        return Configuration(path, pack, project, kind, "资源包", path.name), "# 中文语言文件\n"
     if kind in EXTRA_FOLDERS:
         path, category, title, data = extra_configuration(project, pack, kind, name, side)
         _check_target(project, path)
@@ -279,7 +320,12 @@ def config_role(relative, kind, side):
 
 
 def json_category(relative):
-    kind = TYPES.get(relative.parts[0].lower(), "其他 JSON")
+    folder, stem = relative.parts[0].casefold(), relative.stem.casefold()
+    if folder == "sounds" and stem == "music_definitions":
+        return MUSIC
+    if folder == "netease_dimension" and stem.replace("_", " ") in VANILLA_DIMENSIONS:
+        return "维度"
+    kind = TYPES.get(folder, "其他 JSON")
     if kind == "界面" and relative.stem.casefold() in UI_CONFIG_STEMS:
         return "界面配置"
     return kind
@@ -288,7 +334,7 @@ def json_category(relative):
 def identifier(data, fallback):
     if isinstance(data, dict):
         for key, value in data.items():
-            if key.startswith("minecraft:") and isinstance(value, dict):
+            if key.startswith(("minecraft:", "netease:")) and isinstance(value, dict):
                 description = value.get("description")
                 if isinstance(description, dict) and isinstance(description.get("identifier"), str):
                     return description["identifier"]
@@ -299,13 +345,16 @@ def identifier(data, fallback):
             entries = data.get(key)
             if isinstance(entries, list) and entries and isinstance(entries[0], dict):
                 entry = entries[0]
-                return str(entry.get("labelText") or entry.get("name") or fallback)
+                return str(entry.get("labelText") or entry.get("group_name") or entry.get("name") or fallback)
     return fallback
 
 
 def config_display_name(data, kind):
     if not isinstance(data, dict):
         return ""
+    if kind == "自定义命令":
+        description = data.get("description")
+        return " ".join(description.split()) if isinstance(description, str) else ""
     for key in BODY_KEYS.get(kind, ()):
         body = data.get(key)
         components = body.get("components") if isinstance(body, dict) else None
@@ -316,6 +365,44 @@ def config_display_name(data, kind):
             if isinstance(name, str) and name.strip():
                 return name.strip()
     return ""
+
+
+def is_chinese_language(relative):
+    return relative.as_posix().casefold() in ("texts/zh_cn.lang", "texts/zh_tw.lang")
+
+
+LANGUAGE_ENTRY = re.compile(
+    r"^(?![ \t]*#)(?P<key>[^=\r\n]+)=(?P<value>[^\r\n]*?)(?:\t#[^\r\n]*)?(?:\r?\n|$)", re.M)
+
+
+def language_entries(source):
+    return {match["key"].strip(): match["value"] for match in LANGUAGE_ENTRY.finditer(source) if match["key"].strip()}
+
+
+def replace_language_entries(source, values):
+    if not isinstance(values, dict) or any(
+            not isinstance(key, str) or not key or key.strip() != key or key.startswith("#") or
+            any(char in key for char in "=\r\n\x00") or not isinstance(value, str) or
+            any(char in value for char in "\r\n\x00") or "\t#" in value for key, value in values.items()):
+        raise ValueError("语言项应为有效的语言键和单行译文")
+    pending = values.copy()
+    for match in reversed(tuple(LANGUAGE_ENTRY.finditer(source))):
+        key = match["key"].strip()
+        if not key:
+            continue
+        if key not in values:
+            source = source[:match.start()] + source[match.end():]
+        elif key in pending:
+            value = pending.pop(key)
+            if value != match["value"]:
+                start, end = match.span("value")
+                source = source[:start] + value + source[end:]
+    if pending:
+        newline = "\r\n" if "\r\n" in source else "\n"
+        if source and not source.endswith("\n"):
+            source += newline
+        source += "".join(f"{key}={value}{newline}" for key, value in pending.items())
+    return source
 
 
 def read_bytes(path):
@@ -345,7 +432,11 @@ def scan_project(project, collect):
             for name in sorted(names):
                 path = base / name
                 suffix = path.suffix.lower()
-                if suffix not in (".json", ".jsonc", ".py") or linked(path):
+                if suffix not in (".json", ".jsonc", ".py", ".lang") or linked(path):
+                    continue
+                if suffix == ".lang":
+                    if side == RESOURCE and is_chinese_language(path.relative_to(pack)):
+                        files.append(Configuration(path, pack, project, CHINESE_LANGUAGE, "资源包", path.name))
                     continue
                 if suffix == ".py":
                     files.append(Configuration(path, pack, project, PYTHON, "脚本", path.stem))
@@ -471,13 +562,22 @@ class Document:
         self.undo = []
         self.redo = []
 
+    def parse(self, source=None):
+        source = self.source if source is None else source
+        return language_entries(source) if self.record.kind == CHINESE_LANGUAGE else parse_jsonc(source)[0]
+
     def node(self, path):
-        data, _ = parse_jsonc(self.source)
+        data = self.parse()
         for part in path:
             data = data[part]
         return data
 
     def replace(self, path, new_value):
+        if self.record.kind == CHINESE_LANGUAGE:
+            if len(path) > 1:
+                raise ValueError("语言文件只包含语言键和译文")
+            values = self.parse() | {path[0]: new_value} if path else new_value
+            return replace_language_entries(self.source, values)
         _, clean = parse_jsonc(self.source)
         start, end = value_span(clean, path)
         line = self.source[self.source.rfind("\n", 0, start) + 1:start]

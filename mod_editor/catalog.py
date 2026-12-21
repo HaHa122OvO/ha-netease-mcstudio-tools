@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 
 from .documents import BODY_KEYS, parse_jsonc, read_source
-from .field_metadata import COMMAND_ARGS, COOLDOWN_FIELDS, COMPONENT_FIELD_DEFAULTS, COMPONENT_HINTS, COMPONENT_NAMES, FIELD_NAMES, command_arg
+from .field_metadata import COMMAND_ARGS, COOLDOWN_FIELDS, COMPONENT_FIELD_DEFAULTS, COMPONENT_HINTS, COMPONENT_NAMES, FIELD_NAMES, command_arg, MUSIC_SCENES
 
 MCS_CATALOG = Path("C:/MCStudioDownload/MCX64Editor/Res/MC/EntityDoc.json")
 VANILLA_ENTITIES = Path("C:/MCStudioDownload/game/MinecraftPE_Netease/3.10.0.467018/data/behavior_packs/vanilla/entities")
@@ -214,6 +214,13 @@ def is_legacy(data, kind):
 
 
 def field_defaults(kind, path):
+    if kind == "音乐" and not path:
+        return {scene: {"event_name": "", "min_delay": 60, "max_delay": 180}
+                for scene in MUSIC_SCENES}
+    if kind == "物品分组" and len(path) == 2 and path[0] == "groups":
+        return {"group_name": "", "icon": "", "list": []}
+    if kind == "结构池" and len(path) == 3 and path[-2] == "pool":
+        return {"structure_name": "", "path": "", "weight": 1, "match_terrain": False}
     if not path and kind == "自定义命令":
         return {"format_version": "0.0.1", "name": "", "description": "", "requires_cheats": False,
                 "permission_level": "game_directors", **{key: [] for key in COMMAND_ARGS}}
@@ -225,6 +232,12 @@ def field_defaults(kind, path):
 
 
 def array_default(kind, path):
+    if kind == "物品分组" and path == ("groups",):
+        return field_defaults(kind, (*path, 0))
+    if kind == "物品分组" and path and path[-1] == "list":
+        return ""
+    if kind == "结构池" and path == ("netease:large_feature_pool", "pool"):
+        return field_defaults(kind, (*path, 0))
     if kind == "自定义命令" and len(path) == 1 and command_arg(path):
         return {"name": "", "type": "target"}
     if kind == "书本" and path == ("pages",):

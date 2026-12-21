@@ -77,9 +77,8 @@ class _NbtReader:
             raise ValueError(f"level.dat 中的 NBT 类型无效：{kind}")
 
 
-def _read_level(path):
-    """读取并校验 level.dat，返回世界根标签在数据体中的位置。"""
-    data = path.read_bytes()
+def _read_level(data):
+    """校验 level.dat 字节，返回世界根标签在数据体中的位置。"""
     if len(data) <= _HEADER.size:
         raise ValueError("level.dat 缺少基岩版存档头")
     version, length = _HEADER.unpack_from(data)
@@ -98,20 +97,43 @@ def _read_level(path):
 
 
 def validate_level(path):
-    _read_level(path)
+    _read_level(path.read_bytes())
 
 
-def configure_level(path, *, generator=None, seed=None):
-    "只更新根层的 Generator 和 RandomSeed，保留其他存档数据"
+def _level_name_tag(name):
+    encoded = name.encode("utf-8")
+    if len(encoded) > 65535:
+        raise ValueError("存档名称编码后过长")
+    return 8, struct.pack("<H", len(encoded)) + encoded
+
+
+def renamed_level(data, name):
+    """生成修改了世界名称的 level.dat 字节。"""
+    return _update_level(data, {b"LevelName": _level_name_tag(name)})
+
+
+def configure_level(path, *, generator=None, seed=None, game_type=None, spawn=None, name=None):
+    "更新世界根层设置，保留其他存档数据"
     edits = {}
     if generator is not None:
         edits[b"Generator"] = (_INT, struct.pack("<i", generator))
     if seed is not None:
         edits[b"RandomSeed"] = (_LONG, struct.pack("<q", seed))
+    if game_type is not None:
+        edits[b"GameType"] = (_INT, struct.pack("<i", game_type))
+    if spawn is not None:
+        for key, value in zip((b"SpawnX", b"SpawnY", b"SpawnZ"), spawn, strict=True):
+            edits[key] = (_INT, struct.pack("<i", value))
+    if name is not None:
+        edits[b"LevelName"] = _level_name_tag(name)
     if not edits:
         return
 
-    version, body, tags = _read_level(path)
+    path.write_bytes(_update_level(path.read_bytes(), edits))
+
+
+def _update_level(data, edits):
+    version, body, tags = _read_level(data)
     replacements = []
     for kind, name, start, end in tags:
         edit = edits.pop(name, None)
@@ -129,4 +151,4 @@ def configure_level(path, *, generator=None, seed=None):
         for name, (kind, payload) in edits.items():
             body.extend(struct.pack("<BH", kind, len(name)) + name + payload)
         body.append(0)
-    path.write_bytes(_HEADER.pack(version, len(body)) + body)
+    return _HEADER.pack(version, len(body)) + body

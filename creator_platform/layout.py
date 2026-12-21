@@ -2,10 +2,10 @@
 from datetime import datetime
 from html import unescape
 from html.parser import HTMLParser
-import tkinter as tk
+from bedrock_ui.qt_api import ui as widgets
 import webbrowser
 from urllib.parse import urlsplit
-from tkinter import ttk
+from bedrock_ui.qt_api import themed
 
 
 from bedrock_ui.navigation import PageNavigation
@@ -13,7 +13,7 @@ from bedrock_ui.skin import PixelMenu, pixel_icon
 from bedrock_ui.widgets import button as themed_button, dropdown
 from creator_platform.media import ImagePreview, artwork_cover, image_url
 from bedrock_ui.theme import (ACCENT, BG as BACKGROUND, CARD as SURFACE, FIELD, FONT, INK as TEXT, MUTED,
-                        PAPER_INK, RIM as LINE, SIDEBAR as RAIL, configure_theme)
+                        PAPER_INK, RIM as LINE, SIDEBAR as RAIL)
 
 SURFACE_ALT = "#4c4d4e"
 GREEN = "#b4e083"
@@ -24,29 +24,8 @@ GOLD = "#f2cd8d"
 RED = "#f3a498"
 
 
-def configure_portal(parent):
-    style = ttk.Style(parent)
-    if "Bedrock.Button.border" not in style.element_names():
-        configure_theme(parent.winfo_toplevel())
-    for name, base in (("Portal.TButton", "TButton"), ("PortalPrimary.TButton", "Action.TButton"),
-                       ("PortalQuiet.TButton", "TButton"),
-                       ("Portal.TEntry", "TEntry"),
-                       ("Portal.TCombobox", "TCombobox")):
-        style.layout(name, style.layout(base))
-        style.configure(name, **(style.configure(base) or {}))
-        style.map(name, **style.map(base))
-    style.configure("Portal.Treeview", rowheight=40, background=SURFACE, fieldbackground=SURFACE,
-                    foreground=TEXT, borderwidth=0, font=(FONT, 10))
-    style.configure("Portal.Treeview.Heading", padding=(8, 6), foreground=PAPER_INK,
-                    font=(FONT, 9, "bold"))
-    style.map("Portal.Treeview", background=[("selected", ACCENT)], foreground=[("selected", TEXT)])
-    style.configure("Paged.Portal.Treeview", rowheight=32)
-    style.configure("Portal.Horizontal.TProgressbar", background=PRIMARY, troughcolor=SURFACE,
-                    bordercolor=SURFACE, lightcolor=PRIMARY, darkcolor=PRIMARY)
-
-
 def label(parent, text="", *, size=10, bold=False, color=TEXT, bg=None, **options):
-    return tk.Label(parent, text=text, fg=color, bg=bg or parent.cget("background"),
+    return widgets.Label(parent, text=text, fg=color, bg=bg or parent.cget("background"),
                     font=(FONT, size, "bold" if bold else "normal"), anchor="w", justify="left", **options)
 
 
@@ -56,9 +35,9 @@ def button(parent, text, command, *, primary=False, quiet=False):
 
 
 def heading(parent, title, subtitle=""):
-    bar = tk.Frame(parent, bg=BACKGROUND)
+    bar = widgets.Frame(parent, bg=BACKGROUND)
     bar.pack(fill="x", pady=(0, 14))
-    main = tk.Frame(bar, bg=BACKGROUND)
+    main = widgets.Frame(bar, bg=BACKGROUND)
     main.pack(side="left", fill="x", expand=True)
     label(main, title, size=21, bold=True).pack(fill="x")
     if subtitle:
@@ -119,7 +98,7 @@ def plain_text(value):
     return "".join(parser.parts).strip()
 
 
-class PageTree(ttk.Treeview):
+class PageTree(themed.Treeview):
     "按完整可见行数计算页容量的表格。"
 
     def __init__(self, parent, columns, resized, *, compact=()):
@@ -162,7 +141,7 @@ class PageTree(ttk.Treeview):
         self.size_job = None
         if not self.winfo_ismapped() or self.winfo_height() < 45:
             return
-        row_height = int(ttk.Style(self).lookup("Paged.Portal.Treeview", "rowheight") or 32)
+        row_height = self.row_height()
         header = max((y + 1 for y in range(2, 64) if self.identify_region(7, y) == "heading"), default=30)
         capacity = min(50, max(1, (self.winfo_height() - header - 3) // row_height))
         if not self.measured or capacity != self.capacity:
@@ -171,7 +150,7 @@ class PageTree(ttk.Treeview):
             self.resized()
 
 
-class WorkList(tk.Frame):
+class WorkList(widgets.Frame):
     def __init__(self, parent, open_row, edit_row, more_row, resized):
         super().__init__(parent, bg=SURFACE)
         self.open_row, self.edit_row, self.more_row = open_row, edit_row, more_row
@@ -203,7 +182,7 @@ class WorkList(tk.Frame):
                 return self.invoke(self.table.displayed[index], iid, (event.x_root, event.y_root))
 
     def open_selected(self, event):
-        if event.type == tk.EventType.ButtonPress:
+        if event.type == widgets.EventType.ButtonPress:
             column = self.table.identify_column(event.x)
             if not column or int(column[1:]) > len(self.table.displayed) - 3:
                 return
@@ -258,7 +237,7 @@ def platform_link(value):
 DASHBOARD_RANK_LIMIT = 50
 
 
-class Dashboard(tk.Frame):
+class Dashboard(widgets.Frame):
     metrics = (
         ("本月钻石", "this_month_diamond", "上月", "last_month_diamond", "month_diamond_diff", GREEN),
         ("昨日钻石", "yesterday_diamond", "近 14 日均值", "days_14_average_diamond", "day_diamond_diff", GOLD),
@@ -276,21 +255,21 @@ class Dashboard(tk.Frame):
         bar.pack_configure(pady=(0, 8))
         button(bar, "刷新工作台", refresh).pack(side="right")
 
-        self.deck = tk.Frame(self, bg=BACKGROUND)
+        self.deck = widgets.Frame(self, bg=BACKGROUND)
         self.deck.pack(fill="both", expand=True)
-        self.main = tk.Frame(self.deck, bg=BACKGROUND)
-        self.side = tk.Frame(self.deck, bg=BACKGROUND)
+        self.main = widgets.Frame(self.deck, bg=BACKGROUND)
+        self.side = widgets.Frame(self.deck, bg=BACKGROUND)
         self.main.grid(row=0, column=0, sticky="nsew", padx=(0, 9))
         self.side.grid(row=0, column=1, sticky="nsew")
         self.deck.rowconfigure(0, weight=1)
         self.deck.columnconfigure(0, weight=3)
         self.deck.columnconfigure(1, weight=1, minsize=248)
 
-        featured = tk.Frame(self.main, bg=BACKGROUND)
+        featured = widgets.Frame(self.main, bg=BACKGROUND)
         featured.pack(fill="x", pady=(0, 7))
         featured.columnconfigure(0, weight=3)
         featured.columnconfigure(1, weight=2)
-        self.hero = tk.Frame(featured, bg=RAIL, padx=10, pady=4)
+        self.hero = widgets.Frame(featured, bg=RAIL, padx=10, pady=4)
         self.hero.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
         self.featured = label(self.hero, "", size=10, bold=True, width=1)
         self.featured.pack(fill="x", pady=(0, 1))
@@ -298,7 +277,7 @@ class Dashboard(tk.Frame):
         self.banner.configure(width=1, height=155)
         self.banner.pack(fill="x", pady=(0, 4))
         self.banner.bind("<Button-1>", lambda event: self.read_feature())
-        hero_actions = tk.Frame(self.hero, bg=RAIL)
+        hero_actions = widgets.Frame(self.hero, bg=RAIL)
         hero_actions.pack(fill="x", pady=(1, 0))
         self.open_feature = button(hero_actions, "查看", self.read_feature)
         self.open_feature.configure(width=5)
@@ -316,25 +295,25 @@ class Dashboard(tk.Frame):
         self.articles = []
         self.feature_index = 0
 
-        news = self.news_card = tk.Frame(featured, bg=SURFACE, padx=10, pady=8)
+        news = self.news_card = widgets.Frame(featured, bg=SURFACE, padx=10, pady=8)
         news.grid(row=0, column=1, sticky="nsew")
         self.news_head = self.panel_title(news, "新闻资讯")
         button(self.news_head, "更多公告", lambda: open_notices("")).pack(side="right")
-        self.news = tk.Frame(news, bg=SURFACE)
+        self.news = widgets.Frame(news, bg=SURFACE)
         self.news.pack(fill="both", expand=True)
         self.news_rows = []
 
-        sections = self.link_sections = tk.Frame(self.main, bg=BACKGROUND)
+        sections = self.link_sections = widgets.Frame(self.main, bg=BACKGROUND)
         sections.pack(fill="x", pady=(0, 7))
         sections.columnconfigure((0, 1), weight=1, uniform="sections")
-        tools = tk.Frame(sections, bg=SURFACE, padx=10, pady=8)
+        tools = widgets.Frame(sections, bg=SURFACE, padx=10, pady=8)
         tools.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
         self.panel_title(tools, "开发工具与教程")
         links = (
             ("开发者指南", "https://mc.163.com/dev/guide.html"),
             ("MCStudio 工具下载", "https://adl.netease.com/d/g/mc/c/dev"),
         )
-        tool_links = tk.Frame(tools, bg=SURFACE)
+        tool_links = widgets.Frame(tools, bg=SURFACE)
         tool_links.pack(fill="x")
         tool_links.columnconfigure((0, 1), weight=1, uniform="tool")
         for index, (title, url) in enumerate(links):
@@ -344,27 +323,27 @@ class Dashboard(tk.Frame):
         button(tool_links, "手机版测试工具下载", open_mobile).grid(
             row=2, column=0, columnspan=2, sticky="ew", padx=2, pady=2)
 
-        platform = tk.Frame(sections, bg=SURFACE, padx=10, pady=8)
+        platform = widgets.Frame(sections, bg=SURFACE, padx=10, pady=8)
         platform.grid(row=0, column=1, sticky="nsew")
         self.panel_title(platform, "平台信息")
         platform_actions = (("协议", open_agreement), ("开发者社媒账号汇总", open_social),
                             ("公告", lambda: open_notices("")))
         for title, action in platform_actions:
             button(platform, title, action).pack(fill="x", padx=2, pady=2)
-        self.small_links = tk.Frame(self.main, bg=BACKGROUND)
+        self.small_links = widgets.Frame(self.main, bg=BACKGROUND)
         self.links_compact = False
         tool_actions = tuple((title, lambda link=url: webbrowser.open_new_tab(link)) for title, url in links)
         self.link_menu("开发工具与教程", (*tool_actions, ("手机版测试工具下载", open_mobile)))
         self.link_menu("平台信息", platform_actions)
-        self.stats = tk.Frame(self.main, bg=SURFACE, padx=8, pady=3)
+        self.stats = widgets.Frame(self.main, bg=SURFACE, padx=8, pady=3)
         self.stats.pack(fill="x")
         stats_head = self.panel_title(self.stats, "最新数据")
         button(stats_head, "查看数据分析", open_insights).pack(side="right")
-        self.metrics_grid = tk.Frame(self.stats, bg=SURFACE)
+        self.metrics_grid = widgets.Frame(self.stats, bg=SURFACE)
         self.metrics_grid.pack(fill="x")
         self.cards, self.values, self.notes = [], [], []
         for index, (title, _, _, _, _, color) in enumerate(self.metrics):
-            card = tk.Frame(self.metrics_grid, bg=FIELD, padx=6, pady=3)
+            card = widgets.Frame(self.metrics_grid, bg=FIELD, padx=6, pady=3)
             self.cards.append(card)
             icon = pixel_icon(card, "diamond" if index < 2 else "free_download_symbol", 18)
             label(card, title, size=9, color=MUTED, image=icon, compound="left").pack(fill="x")
@@ -377,21 +356,21 @@ class Dashboard(tk.Frame):
         self.last_columns = 0
         self.metrics_grid.bind("<Configure>", self.reflow)
 
-        publishing = tk.Frame(self.side, bg=SURFACE, padx=12, pady=10)
+        publishing = widgets.Frame(self.side, bg=SURFACE, padx=12, pady=10)
         publishing.pack(fill="x", pady=(0, 10))
         self.panel_title(publishing, "资源发布")
         self.create = button(publishing, "发布新资源", create, primary=True)
         self.create.pack(fill="x", pady=(0, 7))
-        actions = tk.Frame(publishing, bg=SURFACE)
+        actions = widgets.Frame(publishing, bg=SURFACE)
         actions.pack(fill="x")
         button(actions, "管理作品", open_works).pack(side="left", fill="x", expand=True, padx=(0, 4))
         button(actions, "站内邮件", open_mail).pack(side="left", fill="x", expand=True)
 
-        rank_panel = tk.Frame(self.side, bg=SURFACE, padx=12, pady=10)
+        rank_panel = widgets.Frame(self.side, bg=SURFACE, padx=12, pady=10)
         rank_panel.pack(fill="both", expand=True)
         rank_head = self.panel_title(rank_panel, "作品榜单")
         button(rank_head, "查看全部", ranks).pack(side="right")
-        selectors = tk.Frame(rank_panel, bg=SURFACE)
+        selectors = widgets.Frame(rank_panel, bg=SURFACE)
         selectors.pack(fill="x", pady=(0, 6))
         self.board = dropdown(selectors, values=tuple(rank_types), width=12, style="Portal.TCombobox")
         self.board.current(0)
@@ -401,13 +380,13 @@ class Dashboard(tk.Frame):
         self.kind.pack(side="left")
         self.board.bind("<<ComboboxSelected>>", self.change_rank)
         self.kind.bind("<<ComboboxSelected>>", self.change_rank)
-        navigation = tk.Frame(rank_panel, bg=SURFACE)
+        navigation = widgets.Frame(rank_panel, bg=SURFACE)
         navigation.pack(side="bottom", fill="x", pady=(5, 0))
         self.rank_position = label(navigation, color=MUTED, size=9)
         self.rank_position.pack(side="left")
         self.rank_navigation = PageNavigation(navigation, self.change_rank_page, bg=SURFACE, style="PortalQuiet.TButton")
         self.rank_navigation.pack(side="right")
-        self.rank_panel = tk.Frame(rank_panel, bg=SURFACE)
+        self.rank_panel = widgets.Frame(rank_panel, bg=SURFACE)
         self.rank_panel.pack(fill="both", expand=True)
         self.rank_panel.pack_propagate(False)
         self.ranking = ()
@@ -422,7 +401,7 @@ class Dashboard(tk.Frame):
 
     @staticmethod
     def panel_title(parent, text):
-        header = tk.Frame(parent, bg=parent.cget("bg"))
+        header = widgets.Frame(parent, bg=parent.cget("bg"))
         header.pack(fill="x", pady=(0, 3))
         label(header, text, size=10, bold=True).pack(side="left")
         return header
@@ -431,7 +410,7 @@ class Dashboard(tk.Frame):
         menu = PixelMenu(self.small_links)
         for label_text, command in actions:
             menu.add_command(label_text, command)
-        control = button(self.small_links, title, lambda: menu.tk_popup(
+        control = button(self.small_links, title, lambda: menu.popup(
             control.winfo_rootx(), control.winfo_rooty() + control.winfo_height()))
         control.pack(side="left", fill="x", expand=True, padx=(0, 4))
 
@@ -495,7 +474,7 @@ class Dashboard(tk.Frame):
             label(self.rank_panel, self.rank_empty, color=MUTED).pack(fill="x", pady=6)
         for index, item in enumerate(self.ranking[start:start + capacity], start + 1):
             bg = SURFACE if index % 2 else SURFACE_ALT
-            row = tk.Frame(self.rank_panel, bg=bg, padx=4, pady=3)
+            row = widgets.Frame(self.rank_panel, bg=bg, padx=4, pady=3)
             row.pack(fill="x")
             rank = item.get("score_rank") or item.get("rank") or index
             label(row, str(rank), color=GREEN, width=4, bold=True).pack(side="left")

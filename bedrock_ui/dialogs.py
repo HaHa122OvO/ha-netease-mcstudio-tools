@@ -1,35 +1,25 @@
 "主窗口内居中的模态对话框及背景遮罩"
 from functools import wraps
 import re
-import tkinter as tk
-from tkinter import ttk
-from tkinter import colorchooser as native_colorchooser, filedialog as native_filedialog, messagebox as native_messagebox
+from bedrock_ui.qt_api import ui as widgets
+from bedrock_ui.qt_api import themed
+from bedrock_ui.qt_api import colorchooser as native_colorchooser, filedialog as native_filedialog, messagebox as native_messagebox
 from types import SimpleNamespace
 
-import win32con
-import win32gui
-
 from bedrock_ui.skin import pixel_icon, texture_frame
+from bedrock_ui import qt_core
 from bedrock_ui.motion import Motion
 from bedrock_ui.theme import BG, EDGE, INK, PAPER, PAPER_INK
 from bedrock_ui.widgets import button, text_input
 
 
 def _show_owned(window, owner):
+    window.transient(owner)
     window.deiconify()
     window.update_idletasks()
-    frame = win32gui.GetAncestor(int(window.wm_frame(), 0), win32con.GA_ROOT)
-    owner_frame = win32gui.GetAncestor(int(owner.wm_frame(), 0), win32con.GA_ROOT)
-    # 在 Windows 上，Tk 不为无边框窗口设置所有者。
-    style = win32gui.GetWindowLong(frame, win32con.GWL_STYLE)
-    win32gui.SetWindowLong(frame, win32con.GWL_STYLE, (style & ~win32con.WS_CHILD) | win32con.WS_POPUP)
-    win32gui.SetWindowLong(frame, win32con.GWL_HWNDPARENT, owner_frame)
-    flags = (win32con.SWP_FRAMECHANGED | win32con.SWP_NOMOVE | win32con.SWP_NOSIZE
-             | win32con.SWP_NOZORDER | win32con.SWP_NOACTIVATE)
-    win32gui.SetWindowPos(frame, 0, 0, 0, 0, 0, flags)
 
 
-class WindowBackdrop(tk.Toplevel):
+class WindowBackdrop(widgets.Toplevel):
     def __init__(self, owner):
         super().__init__(owner)
         self.owner = owner
@@ -74,7 +64,7 @@ filedialog = SimpleNamespace(
 )
 
 
-class CenteredDialog(tk.Toplevel):
+class CenteredDialog(widgets.Toplevel):
     def __init__(self, parent, title, *, animate=True):
         super().__init__(parent)
         self.withdraw()
@@ -92,15 +82,15 @@ class CenteredDialog(tk.Toplevel):
         self.close_action = self.dismiss
         self.protocol("WM_DELETE_WINDOW", self.request_close)
 
-        title_bar = tk.Frame(self, bg=PAPER, highlightthickness=0)
+        title_bar = widgets.Frame(self, bg=PAPER, highlightthickness=0)
         title_bar.pack(side="top", fill="x")
         close_icon = pixel_icon(title_bar, "close_button_default", 19)
-        self.close_button = ttk.Button(title_bar, text="" if close_icon else "×", image=close_icon or "",
+        self.close_button = themed.Button(title_bar, text="" if close_icon else "×", image=close_icon or "",
                                        command=self.request_close, style="Icon.TButton")
         self.close_button.pack(side="right", padx=(0, 5), pady=3)
-        tk.Label(title_bar, text=title, bg=PAPER, fg=PAPER_INK,
+        widgets.Label(title_bar, text=title, bg=PAPER, fg=PAPER_INK,
                  font=("Microsoft YaHei UI", 11, "bold")).pack(side="left", padx=12, pady=5)
-        tk.Frame(self, bg=EDGE, height=2).pack(side="top", fill="x")
+        widgets.Frame(self, bg=EDGE, height=2).pack(side="top", fill="x")
 
     def request_close(self):
         if not self.dismissing:
@@ -114,10 +104,10 @@ class CenteredDialog(tk.Toplevel):
             self.attributes("-alpha", 0.08)
             self.scrim.attributes("-alpha", 0.04)
         _show_owned(self.scrim, self.owner)
-        _show_owned(self, self.scrim)
+        self.grab_set()
+        _show_owned(self, self.owner)
         self.reposition()
         self.owner_binding = self.owner.bind("<Configure>", self.owner_configured, add="+")
-        self.grab_set()
         self.focus_dialog()
         if self.animate:
             self.fade_to(1.0, 0.18)
@@ -200,9 +190,9 @@ def _wait_for_dialog(dialog, initial):
 def ask_text(title, prompt, *, parent, initialvalue="", show=""):
     "显示基岩风格输入弹窗，取消时返回 None。"
     dialog = CenteredDialog(parent.winfo_toplevel(), title)
-    panel = tk.Frame(dialog, bg=BG, padx=14, pady=12)
+    panel = widgets.Frame(dialog, bg=BG, padx=14, pady=12)
     panel.pack(fill="both", expand=True)
-    ttk.Label(panel, text=prompt, wraplength=360).pack(anchor="w")
+    themed.Label(panel, text=prompt, wraplength=360).pack(anchor="w")
     entry = text_input(panel, width=40, show=show)
     entry.pack(fill="x", pady=(8, 0))
     if initialvalue:
@@ -217,7 +207,7 @@ def ask_text(title, prompt, *, parent, initialvalue="", show=""):
             result = entry.get()
             dialog.dismiss()
 
-    footer = tk.Frame(panel, bg=BG)
+    footer = widgets.Frame(panel, bg=BG)
     footer.pack(fill="x", pady=(12, 0))
     accept = button(footer, "确定", accept_text, style="Action.TButton", width=10)
     accept.pack(side="right")
@@ -235,7 +225,7 @@ def ask_text(title, prompt, *, parent, initialvalue="", show=""):
 
 
 def pixel_message(kind, title, message, *, parent=None, default=None, detail=None, **options):
-    parent = parent or tk._default_root
+    parent = parent or qt_core.root_widget()
     native = getattr(native_messagebox, kind)
     if parent is None or not parent.winfo_toplevel().winfo_viewable() or options:
         kwargs = dict(options)
@@ -258,35 +248,35 @@ def pixel_message(kind, title, message, *, parent=None, default=None, detail=Non
             dialog.dismiss()
 
     dialog.close_action = lambda: close(False if question else "ok")
-    panel = tk.Frame(dialog, bg=BG, padx=16, pady=15)
+    panel = widgets.Frame(dialog, bg=BG, padx=16, pady=15)
     panel.pack(fill="both", expand=True)
     text = str(message) + ("\n\n" + str(detail) if detail else "")
     icon_name = "WarningGlyph" if kind in ("showwarning", "showerror") else "icon_book_writable"
     image = pixel_icon(panel, icon_name, 28)
-    content = tk.Frame(panel, bg=BG)
+    content = widgets.Frame(panel, bg=BG)
     content.pack(fill="both", expand=True)
     if image:
-        tk.Label(content, image=image, bg=BG).pack(side="left", anchor="n", padx=(0, 10))
+        widgets.Label(content, image=image, bg=BG).pack(side="left", anchor="n", padx=(0, 10))
     if len(text) > 760:
-        body = tk.Text(content, width=46, height=12, wrap="word", relief="flat", bg=BG, fg=INK,
+        body = widgets.Text(content, width=46, height=12, wrap="word", relief="flat", bg=BG, fg=INK,
                        font=("Microsoft YaHei UI", 10))
-        scrollbar = ttk.Scrollbar(content, command=body.yview)
+        scrollbar = themed.Scrollbar(content, command=body.yview)
         scrollbar.pack(side="right", fill="y")
         body.configure(yscrollcommand=scrollbar.set)
         body.insert("1.0", text)
         body.configure(state="disabled")
         body.pack(side="left", fill="both", expand=True)
     else:
-        tk.Label(content, text=text, wraplength=410, justify="left", anchor="nw",
+        widgets.Label(content, text=text, wraplength=410, justify="left", anchor="nw",
                  fg=INK, bg=BG, font=("Microsoft YaHei UI", 10)).pack(side="left", fill="both", expand=True)
-    footer = tk.Frame(panel, bg=BG)
+    footer = widgets.Frame(panel, bg=BG)
     footer.pack(fill="x", pady=(14, 0))
     accept_result = True if question else "ok"
-    accept = ttk.Button(footer, text="确定", command=lambda: close(accept_result), style="Action.TButton", width=10)
+    accept = themed.Button(footer, text="确定", command=lambda: close(accept_result), style="Action.TButton", width=10)
     accept.pack(side="right")
     decline = None
     if question:
-        decline = ttk.Button(footer, text="取消", command=lambda: close(False), width=10)
+        decline = themed.Button(footer, text="取消", command=lambda: close(False), width=10)
         decline.pack(side="right", padx=7)
     initial = decline if default == "no" and decline else accept
     def accept_on_enter(_event):

@@ -6,7 +6,7 @@ import ast
 import operator
 import re
 
-from PIL import ImageFont
+from PIL import Image, ImageFont
 
 ANCHORS = {
     "top_left": (0, 0), "top_middle": (0.5, 0), "top_right": (1, 0),
@@ -21,7 +21,7 @@ COMPARE = {ast.Eq: operator.eq, ast.NotEq: operator.ne, ast.Lt: operator.lt,
            ast.LtE: operator.le, ast.Gt: operator.gt, ast.GtE: operator.ge}
 PREVIEW_BINDINGS = {"#hud_visible": True, "#hud_alpha": 1.0, "#hud_propagate_alpha": True,
                     "#item_name": "", "#is_container_screen": False}
-# The game supplies safe-zone insets. The offline canvas uses a full unobstructed viewport.
+# 离线预览没有设备安全区，默认使用完整画布。
 PREVIEW_VARIABLES = {"$touch": True,
                      "$left_horizontal_safezone_size": [0, "100%"],
                      "$right_horizontal_safezone_size": [0, "100%"],
@@ -352,6 +352,48 @@ def grid_item_count(props, dimensions):
     return dimensions[0] * dimensions[1]
 
 
+def uses_units(values, units):
+    return any(isinstance(value, str) and any(match[3] in units for match in SIZE_TOKEN.finditer(value))
+               for value in values)
+
+
+def child_lengths(node, props, parent, variables, bindings, document, seconds, fallback, depth=0):
+    measured = []
+    for child in node.children:
+        sub, extended = effective(child, variables, bindings, document, seconds)
+        if included(sub) and visible(sub):
+            measured.append(fit_size(child, sub, parent, extended, bindings, document, seconds, depth=depth+1))
+    largest = tuple(max((child[i] for child in measured), default=fallback[i]) for i in range(2))
+    totals = tuple(sum(child[i] for child in measured) for i in range(2)) if measured else largest
+    if node.kind == "stack_panel" and measured:
+        axis = int(props.get("orientation") != "horizontal")
+        totals = tuple(totals[i] if i == axis else largest[i] for i in range(2))
+    return totals, largest
+
+
+@lru_cache(maxsize=64)
+def texture_dimensions(path, modified):
+    with Image.open(path) as source:
+        return source.size
+
+
+def image_fit(props, document, fallback):
+    if not props.get("texture"):
+        return fallback
+    owner = document.records.get(document.current_path)
+    path = document.texture(props["texture"], owner.pack if owner else None)
+    if path is None:
+        return fallback
+    try:
+        source = texture_dimensions(path, path.stat().st_mtime_ns)
+    except (OSError, ValueError, Image.DecompressionBombError):
+        return fallback
+    base = vector(props.get("base_size"), source)
+    offset = vector(props.get("uv"), (0, 0))
+    extent = vector(props.get("uv_size"), (0, 0))
+    return tuple(numeric(extent[i]) or max(0, numeric(base[i], source[i])-numeric(offset[i])) for i in range(2))
+
+
 def fit_size(node, props, parent, variables, bindings, document, seconds, siblings=(0, 0), largest_sibling=(0, 0), depth=0):
     if depth >= 32:
         return (0, 0)
@@ -384,30 +426,34 @@ def fit_size(node, props, parent, variables, bindings, document, seconds, siblin
         font = font_size(props)
         width = ceil(max(text_width(row, font) for row in rows)) + (2 if content else 0)
         default = (width, ceil(len(rows) * line_height(props)))
-    measured = []
-    if any(isinstance(value, str) and ("%c" in value or value == "wrap_content") for value in size):
-        for child in node.children:
-            sub, extended = effective(child, variables, bindings, document, seconds)
-            if included(sub) and visible(sub):
-                measured.append(fit_size(child, sub, parent, extended, bindings, document, seconds, depth=depth+1))
-    largest = tuple(max((child[i] for child in measured), default=default[i]) for i in range(2))
-    if kind == "stack_panel" and measured:
-        stack_axis = int(props.get("orientation") != "horizontal")
-        content = tuple(sum(child[i] for child in measured) if i == stack_axis else largest[i] for i in range(2))
-    else:
-        content = tuple(sum(child[i] for child in measured) for i in range(2)) if measured else largest
-    if grid_size is not None:
-        content = largest = grid_size
-    guess = tuple(length(size[i], parent, i, default, content, largest, siblings, largest_sibling,
-                         content[i] if measured and size[i] == "wrap_content" else default[i]) for i in range(2))
-    output = []
+    if kind == "image" and "auto" in size:
+        intrinsic = image_fit(props, document, default)
+        default = tuple(intrinsic[i] if size[i] == "auto" else parent[i] for i in range(2))
     low, high = props.get("min_size"), props.get("max_size")
     low, high = vector(low, (low, low)), vector(high, (high, high))
-    for axis in range(2):
-        minimum = length(low[axis], parent, axis)
-        maximum = length(high[axis], parent, axis, fallback=4000)
-        output.append(max(0, min(maximum if maximum > 0 else 4000, max(minimum, guess[axis]), 4000)))
-    return tuple(output)
+    scope = variables | bindings
+    low = [resolve(value, scope) for value in low]
+    high = [resolve(value, scope) for value in high]
+    content = largest = default
+    if "wrap_content" in size or uses_units((*size, *low, *high), ("%c", "%cm")):
+        content, largest = child_lengths(node, props, parent, variables, bindings, document, seconds, default, depth)
+    if grid_size is not None:
+        content = largest = grid_size
+
+    def axis_size(axis, own):
+        arguments = (parent, axis, own, content, largest, siblings, largest_sibling)
+        fallback = content[axis] if size[axis] == "wrap_content" else default[axis]
+        guess = length(size[axis], *arguments, fallback=fallback)
+        lower = length(low[axis], *arguments)
+        upper = length(high[axis], *arguments, fallback=4000)
+        return max(0, min(upper if upper > 0 else 4000, max(lower, guess), 4000))
+
+    result = [axis_size(axis, default) for axis in range(2)]
+    follows = [uses_units((size[i], low[i], high[i]), (("%y",) if i == 0 else ("%x",))) for i in range(2)]
+    if follows[0] != follows[1]:
+        axis = 0 if follows[0] else 1
+        result[axis] = axis_size(axis, result)
+    return tuple(result)
 
 
 def intersects(first, second):
@@ -424,7 +470,8 @@ def layout(root, document, dimensions, bindings=None, seconds=None, show_hidden=
     frames = []
     budget = [2200]
 
-    def position(node, parent, inherited, z, clip, alpha, resolved=None, size=None, cell=None):
+    def position(node, parent, inherited, z, clip, alpha, resolved=None, size=None, cell=None,
+                 siblings=(0, 0), largest_sibling=(0, 0)):
         if budget[0] <= 0:
             return
         budget[0] -= 1
@@ -435,7 +482,7 @@ def layout(root, document, dimensions, bindings=None, seconds=None, show_hidden=
         x, y, pw, ph = parent
         basis = (pw, ph)
         size = size or fit_size(node, props, basis, variables, bindings, document, seconds)
-        shift = vector(props.get("offset"), (0, 0))
+        shift = [resolve(value, bindings | variables) for value in vector(props.get("offset"), (0, 0))]
         a = ANCHORS.get(str(props.get("anchor_from")), ANCHORS["center"])
         b = ANCHORS.get(str(props.get("anchor_to")), ANCHORS["center"])
         if cell:
@@ -446,8 +493,12 @@ def layout(root, document, dimensions, bindings=None, seconds=None, show_hidden=
                     x, y = (x + offset, y) if axis == 0 else (x, y + offset)
         if node.kind == "screen":
             size = basis
-        movable = (x + pw * a[0] - size[0] * b[0] + length(resolve(shift[0], bindings | variables), basis, 0, size),
-                   y + ph * a[1] - size[1] * b[1] + length(resolve(shift[1], bindings | variables), basis, 1, size))
+        content = largest = (0, 0)
+        if uses_units(shift, ("%c", "%cm")):
+            content, largest = child_lengths(node, props, size, variables, bindings, document, seconds, (0, 0))
+        offsets = [length(shift[i], basis, i, size, content, largest, siblings, largest_sibling) for i in range(2)]
+        movable = (x + pw * a[0] - size[0] * b[0] + offsets[0],
+                   y + ph * a[1] - size[1] * b[1] + offsets[1])
         left, top = movable
         width, height = size
         total_alpha = max(0, min(1, alpha * numeric(props.get("alpha"), 1)))
@@ -479,29 +530,36 @@ def layout(root, document, dimensions, bindings=None, seconds=None, show_hidden=
         cell_parent = (width if horizontal else width / columns, height / rows) if is_grid else size
         sizes = [fit_size(child, sub, cell_parent, extended, bindings, document, seconds)
                  for child, (sub, extended) in zip(children, contexts)]
+        total = tuple(sum(value[i] for value in sizes) for i in range(2))
+        largest = tuple(sorted((value[i] for value in sizes), reverse=True)[:2] for i in range(2))
+
+        def peer_lengths(child_size):
+            remainder = tuple(total[i] - child_size[i] for i in range(2))
+            maximum = tuple((largest[i][1] if len(largest[i]) > 1 else 0)
+                            if child_size[i] == largest[i][0] else largest[i][0] for i in range(2))
+            return remainder, maximum
+
         if is_grid:
             cell_w, cell_h = (max(value[i] for value in sizes) for i in range(2))
             if horizontal:
                 columns = max(1, int(width / cell_w)) if cell_w else 1
             for index, (child, context, child_size) in enumerate(zip(children, contexts, sizes)):
                 cell = (left + index % columns * cell_w, top + index // columns * cell_h, cell_w, cell_h)
-                position(child, cell, variables, z, clip, child_alpha, context, child_size)
+                siblings, other_maximum = peer_lengths(child_size)
+                position(child, cell, variables, z, clip, child_alpha, context, child_size,
+                         siblings=siblings, largest_sibling=other_maximum)
             return
-        total = tuple(sum(value[i] for value in sizes) for i in range(2))
-        maximum = tuple(max(value[i] for value in sizes) for i in range(2))
         cursor = [0, 0]
         axis = int(props.get("orientation") != "horizontal")
-        for index, (child, context, child_size) in enumerate(zip(children, contexts, sizes)):
-            siblings = tuple(max(0, total[i] - child_size[i]) for i in range(2))
-            other_maximum = tuple(max((value[i] for n, value in enumerate(sizes) if index != n), default=0)
-                                  for i in range(2)) if any(isinstance(value, str) and "%sm" in value
-                                  for value in vector(context[0].get("size"), (None, None))) else maximum
+        for child, context, child_size in zip(children, contexts, sizes):
+            siblings, other_maximum = peer_lengths(child_size)
             child_size = fit_size(child, context[0], size, context[1], bindings, document, seconds, siblings, other_maximum)
             cell = None
             if node.kind == "stack_panel":
                 cell = (None, cursor[1]) if axis else (cursor[0], None)
                 cursor[axis] += child_size[axis]
-            position(child, (left, top, width, height), variables, z, clip, child_alpha, context, child_size, cell)
+            position(child, (left, top, width, height), variables, z, clip, child_alpha, context, child_size, cell,
+                     siblings, other_maximum)
 
     position(root, (0, 0, *dimensions), PREVIEW_VARIABLES | document.globals, 0, None, 1)
     return sorted(frames, key=lambda frame: frame.layer)

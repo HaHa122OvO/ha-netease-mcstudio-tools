@@ -116,6 +116,7 @@ def watch_python_changes(channel, stop, running, notify, interval=0.8):
 class DebugChannel:
     def __init__(self, world, parent):
         self.world = world
+        self.world_data = world.resolve()
         self.token = secrets.token_urlsafe(32)
         sources = json.loads((world / META_NAME).read_text(encoding="utf-8"))
         self.sources = sources if isinstance(sources, list) else sources["python"]
@@ -153,7 +154,8 @@ class DebugChannel:
         worlds = self.world.parent
         folder = worlds / level_id
         level_dat = folder / "level.dat"
-        if linked(worlds) or linked(folder) or linked(level_dat) or not level_dat.is_file():
+        own_entry = folder == self.world and folder.is_junction() and folder.resolve() == self.world_data
+        if linked(worlds) or (linked(folder) and not own_entry) or linked(level_dat) or not level_dat.is_file():
             raise ValueError(f"找不到可用的本地存档：{level_id}")
         return folder
 
@@ -204,7 +206,7 @@ class DebugChannel:
                 return
             self.reclaimed = True
 
-    def _reserve(self, side, action, code, path, request_id=None):
+    def _reserve(self, side, action, code, path, request_id=None, *, capture_output=False):
         if side == WORLD_SIDE:
             valid_action = action in WORLD_ACTIONS
         else:
@@ -231,10 +233,11 @@ class DebugChannel:
             label = {"client": "客户端", "server": "服务端", WORLD_SIDE: "存档控制"}[side]
             if not self.ready(side):
                 raise ValueError(f"测试存档的{label}尚未连接")
-            if action in ("reload", *ADDED_ACTIONS, *RENDER_RELOADS, FPS_ACTION):
+            if capture_output or action in ("reload", *ADDED_ACTIONS, *RENDER_RELOADS, FPS_ACTION):
                 version = (self.root / f"{side}.ready").read_text(encoding="ascii").strip()
-                minimum = 5 if action == "reload" else 4 if action == FPS_ACTION else 3 if action in RENDER_RELOADS else 2
-                if not version.isascii() or not version.isdecimal() or not minimum <= int(version) <= 6:
+                minimum = 7 if capture_output else (5 if action == "reload" else 4 if action == FPS_ACTION
+                                                    else 3 if action in RENDER_RELOADS else 2)
+                if not version.isascii() or not version.isdecimal() or not minimum <= int(version) <= 7:
                     raise ValueError("当前测试使用旧版调试包，请重新启动游戏测试")
             if side in self.pending or path.exists():
                 raise ValueError(f"{label}的上一个请求仍在等待处理")
@@ -266,7 +269,7 @@ class DebugChannel:
         request_id = None
         phase = "提交"
         try:
-            request_id = self._reserve(side, action, code, path)
+            request_id = self._reserve(side, action, code, path, capture_output=options.get("capture_output", False))
             if label:
                 phase = "同步"
                 detail = self._sync_for_action(action)
@@ -385,7 +388,7 @@ class DebugChannel:
             version = (self.root / "client.ready").read_text(encoding="ascii").strip()
             copied, removed, _ = self.pack_sync.sync(cancelled=lambda: not active(), ui_only=True)
             restoration = None
-            if version == "6":
+            if version in ("6", "7"):
                 restoration = self._reload_with_restore(request_id, trigger, active)
                 confirmed = restoration.get("confirmed", False)
             else:
@@ -523,7 +526,7 @@ class DebugChannel:
     def python_files(self):
         for original, relative in self.sources:
             original = Path(original)
-            target = self.world / relative
+            target = self.world_data / relative
             for base, dirs, files in os.walk(original):
                 directory = Path(base)
                 dirs[:] = [name for name in dirs if not name.startswith(".") and name != "__pycache__"
@@ -544,9 +547,13 @@ class DebugChannel:
         return snapshot
 
     def sync_python(self):
+        # 通过游戏目录联接进图时，写入仍以测试副本的真实目录为边界。
+        if self.world.resolve() != self.world_data or not self.world_data.is_dir():
+            raise ValueError("当前测试存档入口已失效")
+        behavior = self.world_data / "behavior_packs"
         copied = 0
         for source, destination in self.python_files():
-            if not destination.resolve().is_relative_to(self.world) or linked(destination):
+            if not destination.is_relative_to(behavior) or destination.resolve() != destination or linked(destination):
                 raise ValueError(f"测试脚本路径越界：{destination}")
             data = source.read_bytes()
             if destination.is_file() and destination.read_bytes() == data:
@@ -558,7 +565,7 @@ class DebugChannel:
             try:
                 staged.replace(destination)
                 copied += 1
-                module, sides = script_module(self.world, destination, data)
+                module, sides = script_module(self.world_data, destination, data)
                 if module is not None:
                     for side in HOT_RELOAD_SIDES:
                         self.python_updates[side].pop(module["name"], None)

@@ -3,8 +3,11 @@ from dataclasses import dataclass, field
 from functools import cached_property
 import os
 from pathlib import Path
+from shutil import copyfileobj
 
-from mod_editor.documents import (UI_CONFIG_STEMS, UI_DEFINITION_STEMS, Configuration, _pack_roots, linked,
+from PIL import Image
+
+from mod_editor.documents import (UI_CONFIG_STEMS, UI_DEFINITION_STEMS, Configuration, _check_target, _pack_roots, linked,
                                   parse_jsonc, read_source)
 
 from .layout import merge_variables, resolve
@@ -203,6 +206,41 @@ class UiProject:
                 if path.is_file() and not linked(path) and path.resolve().is_relative_to(root):
                     return path
         return None
+
+    def choose_png(self, path, owner):
+        """引用已有贴图，或将外部 PNG 导入当前资源包。"""
+        source = Path(path).resolve(strict=True)
+        with Image.open(source) as image:
+            if image.format != "PNG" or image.width * image.height > 4194304:
+                raise ValueError("请选择像素总数不超过 4194304 的 PNG 贴图")
+            image.verify()
+        for root in (*self.vanilla, *self.packs):
+            if source.is_relative_to(root / "textures"):
+                return source.relative_to(root).with_suffix("").as_posix()
+        if owner not in self.packs:
+            raise ValueError("找不到当前界面的资源包")
+        folder = owner / "textures" / "ui"
+        target = folder / f"{source.stem}.png"
+        _check_target(owner, target)
+        folder.mkdir(parents=True, exist_ok=True)
+        number = 1
+        while True:
+            with source.open("rb") as original:
+                try:
+                    copy = target.open("xb")
+                except FileExistsError:
+                    number += 1
+                    target = folder / f"{source.stem}_{number}.png"
+                    continue
+                try:
+                    with copy:
+                        copyfileobj(original, copy)
+                except OSError:
+                    target.unlink(missing_ok=True)
+                    raise
+            relative = target.relative_to(owner).with_suffix("").as_posix()
+            self.textures[relative] = target
+            return relative
 
     def resolve(self, path, key):
         self.warnings.clear()

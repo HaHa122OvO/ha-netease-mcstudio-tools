@@ -1,22 +1,27 @@
 "从作品库启动网易基岩版的独立测试存档"
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 import ctypes
 from hashlib import sha256
 import json
+import logging
 import os
 from pathlib import Path
 from queue import Empty, Queue
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import threading
-import tkinter as tk
-from tkinter import ttk
-from time import monotonic
+from bedrock_ui.qt_api import ui as widgets
+from bedrock_ui.qt_api import themed
+from time import monotonic, sleep
 from uuid import uuid4
 import xml.etree.ElementTree as ET
+
+import pywintypes
+import win32event
 
 from work_library.map_pack_import import KINDS, discover_packs, display_version, linked, read_pack, read_world_pack_rows, skipped_entries, world_lists
 from bedrock_ui.collections import CheckList
@@ -31,6 +36,8 @@ from game_testing.map_source import ExternalTestMap, open_test_map
 
 ASSETS = Path(__file__).resolve().parents[1] / "game_test_assets"
 EXE_NAME = "Minecraft.Windows.exe"
+TEST_WORLD_ID = re.compile(r"ha_test_[0-9a-f]{16}")
+TEST_STORAGE = "HaTestWorlds"
 VERSION = re.compile(r"\d+(?:\.\d+)+\Z")
 VERSION_PREFIX = re.compile(r"[0-9]+(?:\.[0-9]+)*")
 PYCHARM_PORT = 5678
@@ -116,13 +123,9 @@ def launch_project_test(projects, project_id, download, addon_ids=(), player="De
     selected_map = open_test_map(Path(source)) if source is not None else nullcontext(find_project(projects, project_id))
     startup = GameStartup()
     with selected_map as project:
-        binary, world = prepare_game_test(project, executable, data_root or default_game_data_dir(), player,
-                                          [addon.folder for addon in extra], debug=debug, pycharm_port=pycharm_port,
-                                          world_options=world_options, startup=startup)
-    try:
-        return start_game(binary, world, project.name, startup=startup)
-    except OSError as error:
-        raise OSError(f"{error}，测试存档已生成在 {world}") from error
+        return prepare_and_start_game(project, executable, data_root or default_game_data_dir(), player,
+                                      [addon.folder for addon in extra], debug, pycharm_port, world_options,
+                                      startup=startup)
 
 
 def write_json(path, data):
@@ -314,15 +317,21 @@ def prepare_game_test(project, executable, data_root, player, additional=(), deb
     if attach_enabled and (type(pycharm_port) is not int or not 1 <= pycharm_port <= 65535):
         raise ValueError("PyCharm 断点端口应为 1 到 65535")
     source = project.folder.resolve(strict=True)
-    worlds = data_root.resolve() / "minecraftWorlds"
-    if linked(worlds):
-        raise ValueError("游戏存档目录是链接，请检查所选游戏数据目录")
-    if worlds.is_relative_to(source) or source.is_relative_to(worlds):
-        raise ValueError("游戏存档目录与原工程目录不能重叠")
+    data_root = data_root.resolve()
+    worlds = data_root / "minecraftWorlds"
+    storage = data_root / TEST_STORAGE
+    for folder in (worlds, storage):
+        if linked(folder):
+            raise ValueError(f"测试目录是链接，请检查所选游戏数据目录：{folder}")
+        if folder.is_relative_to(source) or source.is_relative_to(folder):
+            raise ValueError("游戏存档目录与原工程目录不能重叠")
 
     map_project = project.kind == "地图"
     if map_project and (not (source / "level.dat").is_file() or linked(source / "level.dat")):
         raise ValueError("地图缺少可读取的 level.dat")
+    if startup is not None:
+        startup.prepare(0, "暂存过往测试存档，等待后台删除")
+    clean_previous_test_worlds(worlds)
     if startup is not None:
         startup.prepare(0, "检查地图、游戏版本和模组清单")
     packs = collect_test_packs(additional if map_project else (source, *additional))
@@ -343,8 +352,10 @@ def prepare_game_test(project, executable, data_root, player, additional=(), deb
         "skin_info": {"slim": False, "skin": str(executable.parent / "data/skin_packs/vanilla/steve.png")},
     })
     worlds.mkdir(parents=True, exist_ok=True)
+    storage.mkdir(parents=True, exist_ok=True)
     final = worlds / world_id
-    with tempfile.TemporaryDirectory(prefix=".ha-test-stage-", dir=worlds) as directory:
+    stored = storage / world_id
+    with tempfile.TemporaryDirectory(prefix=".ha-test-stage-", dir=storage) as directory:
         staged = Path(directory) / "world"
         source_pairs = []
         pack_sources = []
@@ -370,7 +381,8 @@ def prepare_game_test(project, executable, data_root, player, additional=(), deb
             shutil.copyfile(ASSETS / "level.dat", staged / "level.dat")
             for kind in KINDS:
                 write_json(staged / f"world_{kind}.json", [])
-        configure_level(staged / "level.dat", generator=world_info.get("world_type"), seed=seed)
+        title = f"[测试] {project.name}"
+        configure_level(staged / "level.dat", generator=world_info.get("world_type"), seed=seed, name=title)
         if startup is not None:
             startup.prepare(2, f"共 {len(packs)} 个包")
         additional_sources = add_test_packs(staged, packs, startup)
@@ -381,7 +393,7 @@ def prepare_game_test(project, executable, data_root, player, additional=(), deb
                             if relative.startswith("behavior_packs/"))
         if debug:
             install_debug_pack(staged, ASSETS / "debug_bridge", source_pairs, pack_sources)
-        (staged / "levelname.txt").write_text(f"[测试] {project.name}", encoding="utf-8")
+        (staged / "levelname.txt").write_text(title, encoding="utf-8")
         write_json(staged / "launch_config.cppconfig", config)
         if attach_enabled:
             mappings = [{"localRoot": Path(original).as_posix(), "remoteRoot": (final / relative).as_posix()}
@@ -394,19 +406,245 @@ def prepare_game_test(project, executable, data_root, player, additional=(), deb
             if not isinstance(project, ExternalTestMap):
                 for ide_project in pycharm_project_roots(source, source_pairs):
                     write_pycharm_run_config(ide_project, attach, source)
-        if final.exists():
+        if final.exists() or linked(final) or stored.exists() or linked(stored):
             raise FileExistsError(final)
-        staged.rename(final)
+        staged.rename(stored)
+        try:
+            create_test_world_entry(final, stored)
+        except (OSError, ValueError):
+            try:
+                move_test_world_to_cleanup(worlds, stored)
+            except (OSError, ValueError):
+                logging.warning("无法暂存启动失败的测试存档：%s", stored, exc_info=True)
+            start_world_cleanup(storage / ".cleanup")
+            raise
     return executable, final
 
 
+@contextmanager
+def test_world_lock(worlds):
+    """让同一存档目录的清理和测试启动跨进程互斥。"""
+    key = sha256(os.path.normcase(str(worlds)).encode("utf-8")).hexdigest()
+    try:
+        mutex = win32event.CreateMutex(None, False, f"Local\\HaDeveloperMenu.TestWorld.{key}")
+    except pywintypes.error as error:
+        raise OSError("无法锁定测试存档目录") from error
+    try:
+        try:
+            result = win32event.WaitForSingleObject(mutex, win32event.INFINITE)
+        except pywintypes.error as error:
+            raise OSError("无法锁定测试存档目录") from error
+        if result not in (win32event.WAIT_OBJECT_0, win32event.WAIT_ABANDONED):
+            raise OSError("无法锁定测试存档目录")
+        try:
+            yield
+        finally:
+            win32event.ReleaseMutex(mutex)
+    finally:
+        mutex.Close()
+
+
+def prepare_and_start_game(project, executable, data_root, player, additional, debug, pycharm_port, world_options,
+                           *, startup):
+    data_root = data_root.resolve()
+    with test_world_lock(data_root / "minecraftWorlds"):
+        binary, world = prepare_game_test(project, executable, data_root, player, additional, debug,
+                                          pycharm_port, world_options, startup=startup)
+        return start_game(binary, world, project.name, startup=startup)
+
+
+def is_menu_test_world(world):
+    """用目录 ID 和菜单生成的启动配置识别旧测试副本。"""
+    if not TEST_WORLD_ID.fullmatch(world.name) or linked(world) or not world.is_dir():
+        return False
+    configuration = world / "launch_config.cppconfig"
+    if linked(configuration):
+        return False
+    try:
+        config = json.loads(configuration.read_text(encoding="utf-8"))
+        level_id = config["world_info"]["level_id"]
+        account = config["player_info"]["urs"]
+        skin = config["skin_info"]["skin"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+    return (level_id == world.name and config.get("room_info") == {} and account == ""
+            and isinstance(skin, str)
+            and skin.replace("\\", "/").casefold().endswith("/skin_packs/vanilla/steve.png"))
+
+
+def game_process_running():
+    """无法确认 Windows 游戏进程的状态时跳过历史清理。"""
+    tasklist = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "tasklist.exe"
+    try:
+        result = subprocess.run([str(tasklist), "/FI", f"IMAGENAME eq {EXE_NAME}", "/FO", "CSV", "/NH"],
+                                capture_output=True, check=True, timeout=5, creationflags=subprocess.CREATE_NO_WINDOW)
+    except (OSError, subprocess.SubprocessError):
+        logging.warning("无法确认游戏进程状态，跳过历史测试存档清理", exc_info=True)
+        return True
+    image = f'"{EXE_NAME.casefold()}",'.encode("ascii")
+    return any(line.lstrip().lower().startswith(image) for line in result.stdout.splitlines())
+
+
+def expected_test_target(entry):
+    """仅识别从游戏存档入口指向同名测试副本的目录联接。"""
+    target = entry.parent.with_name(TEST_STORAGE) / entry.name
+    if (not entry.is_junction() or linked(entry.parent) or linked(target.parent)
+            or linked(target) or entry.resolve() != target):
+        raise ValueError(f"目录联接未指向同名测试副本：{entry}")
+    return target
+
+
+def create_test_world_entry(entry, stored):
+    """在 Minecraft 识别的位置创建指向测试专用目录的入口。"""
+    if (entry.parent.name != "minecraftWorlds" or not TEST_WORLD_ID.fullmatch(entry.name)
+            or stored != entry.parent.with_name(TEST_STORAGE) / entry.name
+            or linked(entry.parent) or linked(stored.parent) or linked(stored)
+            or entry.exists() or linked(entry) or not stored.is_dir()):
+        raise ValueError(f"无法创建测试存档入口：{entry}")
+    powershell = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    command = ('$ErrorActionPreference = "Stop"; '
+               'New-Item -ItemType Junction -Path $env:HA_TEST_WORLD_ENTRY -Target $env:HA_TEST_WORLD_DATA | Out-Null')
+    env = dict(os.environ, HA_TEST_WORLD_ENTRY=str(entry), HA_TEST_WORLD_DATA=str(stored))
+    try:
+        subprocess.run([str(powershell), "-NoProfile", "-NonInteractive", "-Command", command],
+                       capture_output=True, check=True, timeout=10, env=env, creationflags=subprocess.CREATE_NO_WINDOW)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise OSError(f"无法创建游戏测试存档入口：{entry}") from error
+    expected_test_target(entry)
+
+
+def move_test_world_to_cleanup(worlds, world):
+    """先移除游戏存档入口，再用同盘重命名隔离待删除的测试副本。"""
+    storage = worlds.with_name(TEST_STORAGE)
+    pending = storage / ".cleanup"
+    if (world.parent not in (worlds, storage) or not TEST_WORLD_ID.fullmatch(world.name)
+            or linked(worlds) or linked(storage) or linked(pending) or linked(world)
+            or pending.resolve() != pending or world.resolve() != world):
+        raise ValueError(f"无法暂存测试存档：{world}")
+    if not world.is_dir():
+        return
+    pending.mkdir(parents=True, exist_ok=True)
+    target = pending / world.name
+    if target.exists() or linked(target):
+        raise FileExistsError(target)
+    if world.parent == storage:
+        entry = worlds / world.name
+        if entry.exists() or linked(entry):
+            if expected_test_target(entry) != world:
+                raise ValueError(f"测试存档入口与测试副本不匹配：{entry}")
+            entry.rmdir()
+    world.rename(target)
+
+
+def delete_detached_worlds(pending):
+    """后台删除已经移出游戏存档目录的测试副本。"""
+    try:
+        with test_world_lock(pending):
+            if linked(pending) or linked(pending.parent):
+                return
+            for world in pending.iterdir():
+                if not is_menu_test_world(world):
+                    continue
+                try:
+                    remove_test_world(world)
+                except (OSError, ValueError):
+                    logging.warning("无法删除已暂存的测试存档：%s", world, exc_info=True)
+    except OSError:
+        logging.warning("无法扫描待删除测试存档：%s", pending, exc_info=True)
+
+
+def start_world_cleanup(pending):
+    if pending.is_dir() and not linked(pending):
+        threading.Thread(target=delete_detached_worlds, args=(pending,), daemon=False).start()
+
+
+def clean_previous_test_worlds(worlds):
+    storage = worlds.with_name(TEST_STORAGE)
+    if linked(worlds) or linked(storage):
+        return
+    try:
+        if not game_process_running():
+            for directory in (worlds, storage):
+                if not directory.is_dir():
+                    continue
+                for world in directory.iterdir():
+                    if not is_menu_test_world(world):
+                        continue
+                    try:
+                        move_test_world_to_cleanup(worlds, world)
+                    except (OSError, ValueError):
+                        logging.warning("无法暂存历史测试存档：%s", world, exc_info=True)
+    except OSError:
+        logging.warning("无法扫描历史测试存档：%s", worlds, exc_info=True)
+    start_world_cleanup(storage / ".cleanup")
+
+
+def retry_readonly_test_file(remove, path, error):
+    """Windows 无法直接删除只读文件，解除测试副本的只读属性后重试。"""
+    if remove is not os.unlink or not isinstance(error, PermissionError):
+        raise error
+    info = os.lstat(path)
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or not info.st_file_attributes & stat.FILE_ATTRIBUTE_READONLY):
+        raise error
+    os.chmod(path, info.st_mode | stat.S_IWRITE)
+    remove(path)
+
+
+def remove_test_world(world):
+    valid_parent = world.parent.name == "minecraftWorlds" or (
+        world.parent.name == ".cleanup" and world.parent.parent.name == TEST_STORAGE)
+    if not valid_parent or not TEST_WORLD_ID.fullmatch(world.name):
+        raise ValueError(f"无效的测试存档路径：{world}")
+    if world.parent.name == "minecraftWorlds" and world.is_junction():
+        worlds = world.parent
+        move_test_world_to_cleanup(worlds, expected_test_target(world))
+        start_world_cleanup(worlds.with_name(TEST_STORAGE) / ".cleanup")
+        return
+    for attempt in range(5):
+        try:
+            if linked(world.parent) or linked(world) or world.resolve() != world:
+                raise ValueError(f"测试存档路径已重定向：{world}")
+            shutil.rmtree(world, onexc=retry_readonly_test_file)
+            return
+        except FileNotFoundError:
+            if not world.exists():
+                return
+            if attempt == 4:
+                raise
+        except OSError:
+            if attempt == 4:
+                raise
+        sleep(0.25 * 2 ** attempt)
+
+
+def clean_world_after_game(process, world, log_path):
+    process.wait()
+    sleep(0.1)
+    try:
+        with test_world_lock(world.parent):
+            try:
+                stored = expected_test_target(world) if world.is_junction() else world
+                move_test_world_to_cleanup(world.parent, stored)
+            finally:
+                clean_previous_test_worlds(world.parent)
+    except (OSError, ValueError) as error:
+        try:
+            with log_path.open("ab") as log:
+                log.write(f"\n[WARN] 测试存档清理失败：{world} · {error}\n".encode("utf-8"))
+        except OSError:
+            logging.exception("无法记录测试存档清理失败：%s", world)
+
+
 def start_game(executable, world, name, *, startup=None):
-    startup = startup if startup is not None else GameStartup()
-    startup.prepare(4, "创建游戏日志和本地调试通道")
     configuration = world / "launch_config.cppconfig"
     args = [str(executable), f"config={configuration}"]
+    path = LOG_ROOT / f"{world.name}.log"
     channel = None
+    process = None
     try:
+        startup = startup if startup is not None else GameStartup()
+        startup.prepare(4, "创建游戏日志和本地调试通道")
         if (world / META_NAME).is_file():
             attach = world / PYCHARM_ATTACH
             if attach.is_file():
@@ -419,7 +657,6 @@ def start_game(executable, world, name, *, startup=None):
         if getattr(sys, "frozen", False):
             ctypes.windll.kernel32.SetDllDirectoryW(None)
         LOG_ROOT.mkdir(parents=True, exist_ok=True)
-        path = LOG_ROOT / f"{world.name}.log"
         with open_game_log(path) as output:
             output.write((f"[INFO] {name} · {world.name}\n").encode("utf-8"))
             startup.prepare(4, "创建 Minecraft.Windows.exe")
@@ -428,11 +665,18 @@ def start_game(executable, world, name, *, startup=None):
                                        creationflags=subprocess.CREATE_NO_WINDOW, env=environment)
         startup.spawned()
         return GameLogSession(name, world, path, process, channel, startup=startup)
-    except Exception:
+    except Exception as error:
         if channel is not None:
             channel.close()
+        if process is None:
+            try:
+                remove_test_world(world)
+            except (OSError, ValueError) as cleanup_error:
+                raise OSError(f"{error}\n测试存档清理失败：{world} · {cleanup_error}") from error
         raise
     finally:
+        if process is not None:
+            threading.Thread(target=clean_world_after_game, args=(process, world, path), daemon=False).start()
         if getattr(sys, "frozen", False):
             ctypes.windll.kernel32.SetDllDirectoryW(sys._MEIPASS)
 
@@ -471,42 +715,42 @@ class GameTestDialog:
         player = preferences.get("player")
         debug = preferences.get("debug")
         port = preferences.get("pycharm_port")
-        self.executable = tk.StringVar(value=str(executable) if executable else "")
-        self.data_root = tk.StringVar(value=data_root if isinstance(data_root, str) and data_root else str(default_game_data_dir()))
-        self.player = tk.StringVar(value=player if isinstance(player, str) else "开发测试")
-        self.debug = tk.BooleanVar(value=debug if type(debug) is bool else not external)
-        self.pycharm_port = tk.StringVar(value=port if isinstance(port, str) else str(PYCHARM_PORT))
+        self.executable = widgets.StringVar(value=str(executable) if executable else "")
+        self.data_root = widgets.StringVar(value=data_root if isinstance(data_root, str) and data_root else str(default_game_data_dir()))
+        self.player = widgets.StringVar(value=player if isinstance(player, str) else "开发测试")
+        self.debug = widgets.BooleanVar(value=debug if type(debug) is bool else not external)
+        self.pycharm_port = widgets.StringVar(value=port if isinstance(port, str) else str(PYCHARM_PORT))
         status = "每次启动会建立独立测试存档"
         if external:
             status += " · 使用外部地图"
         if missing_addons:
             status += f" · 有 {len(missing_addons)} 个上次选择的附加包未找到"
-        self.status = tk.StringVar(value=status)
-        panel = ttk.Frame(self.window, padding=18)
+        self.status = widgets.StringVar(value=status)
+        panel = themed.Frame(self.window, padding=18)
         panel.pack(fill="both", expand=True)
-        ttk.Label(panel, text=project.name, font=("Microsoft YaHei UI", 15, "bold")).pack(anchor="w", pady=(0, 10))
-        footer = ttk.Frame(panel)
+        themed.Label(panel, text=project.name, font=("Microsoft YaHei UI", 15, "bold")).pack(anchor="w", pady=(0, 10))
+        footer = themed.Frame(panel)
         footer.pack(side="bottom", fill="x", pady=(12, 0))
-        startup_area = ttk.Frame(footer)
+        startup_area = themed.Frame(footer)
         startup_area.pack(side="left", fill="x", expand=True, padx=(0, 14))
-        ttk.Label(startup_area, textvariable=self.status, wraplength=620).pack(anchor="w")
+        themed.Label(startup_area, textvariable=self.status, wraplength=620).pack(anchor="w")
         self.startup_bar = progress(startup_area, maximum=len(PREPARATION))
-        self.dismiss_button = ttk.Button(footer, text="关闭", command=self.close)
-        self.launch_button = ttk.Button(footer, text="启动测试", command=self.start)
+        self.dismiss_button = themed.Button(footer, text="关闭", command=self.close)
+        self.launch_button = themed.Button(footer, text="启动测试", command=self.start)
         self.launch_button.pack(side="right")
         self.dismiss_button.pack(side="right", padx=(0, 8))
-        settings = ttk.Frame(panel)
+        settings = themed.Frame(panel)
         settings.pack(side="left", fill="x", anchor="n")
         self.build_addon_picker(panel)
         self.build_game_picker(settings)
         self.path_row(settings, "游戏数据目录", self.data_root, self.choose_data)
         self.path_row(settings, "本地测试昵称", self.player)
-        debug_row = ttk.Frame(settings)
+        debug_row = themed.Frame(settings)
         debug_row.pack(anchor="w", pady=7)
-        ttk.Checkbutton(debug_row, text="启用本地调试", variable=self.debug,
+        themed.Checkbutton(debug_row, text="启用本地调试", variable=self.debug,
                         command=self.update_debug_options).pack(side="left")
-        ttk.Label(debug_row, text="PyCharm 端口").pack(side="left", padx=(8, 4))
-        self.port_entry = ttk.Entry(debug_row, textvariable=self.pycharm_port, width=7)
+        themed.Label(debug_row, text="PyCharm 端口").pack(side="left", padx=(8, 4))
+        self.port_entry = themed.Entry(debug_row, textvariable=self.pycharm_port, width=7)
         self.port_entry.pack(side="left")
         self.update_debug_options()
         self.build_world_options(settings)
@@ -517,7 +761,7 @@ class GameTestDialog:
         self.port_entry.state(["!disabled"] if self.debug.get() else ["disabled"])
 
     def build_world_options(self, parent):
-        panel = ttk.LabelFrame(parent, text="世界设置", padding=(10, 6))
+        panel = themed.LabelFrame(parent, text="世界设置", padding=(10, 6))
         panel.pack(fill="x", pady=(5, 0))
         for column in (1, 3):
             panel.columnconfigure(column, weight=1)
@@ -537,15 +781,15 @@ class GameTestDialog:
         for index, (key, label, choices) in enumerate(launch_settings):
             row, slot = divmod(index, 2)
             default = next(iter(choices)) if choices else ""
-            variable = tk.StringVar(value=default)
+            variable = widgets.StringVar(value=default)
             self.world_inputs[key] = (variable, choices, default)
-            ttk.Label(panel, text=label).grid(row=row, column=slot * 2, sticky="w", padx=(8 * slot, 5), pady=2)
+            themed.Label(panel, text=label).grid(row=row, column=slot * 2, sticky="w", padx=(8 * slot, 5), pady=2)
             if choices:
                 control = dropdown(panel, textvariable=variable, values=tuple(choices), width=15)
             else:
                 control = text_input(panel, textvariable=variable, width=17)
             control.grid(row=row, column=slot * 2 + 1, sticky="ew", pady=2)
-        ttk.Button(panel, text="恢复默认", command=self.reset_world_options).grid(
+        themed.Button(panel, text="恢复默认", command=self.reset_world_options).grid(
             row=(len(launch_settings) + 1) // 2, column=0, columnspan=4, sticky="e", pady=(4, 0))
 
     def reset_world_options(self):
@@ -577,17 +821,17 @@ class GameTestDialog:
         return world
 
     def build_addon_picker(self, panel):
-        box = ttk.Frame(panel, padding=(16, 0, 0, 0))
+        box = themed.Frame(panel, padding=(16, 0, 0, 0))
         box.pack(side="left", fill="both", expand=True)
-        self.addon_count = tk.StringVar(value=f"同时加载的附加包 · 已选 {len(self.extra_ids)} 个")
-        ttk.Label(box, textvariable=self.addon_count).pack(anchor="w")
-        self.addon_query = tk.StringVar()
+        self.addon_count = widgets.StringVar(value=f"同时加载的附加包 · 已选 {len(self.extra_ids)} 个")
+        themed.Label(box, textvariable=self.addon_count).pack(anchor="w")
+        self.addon_query = widgets.StringVar()
         text_input(box, search=True, textvariable=self.addon_query).pack(fill="x", pady=(6, 8))
-        ttk.Label(box, text="按名称或 ID 搜索，点击一行或按空格勾选").pack(anchor="w", pady=(0, 7))
+        themed.Label(box, text="按名称或 ID 搜索，点击一行或按空格勾选").pack(anchor="w", pady=(0, 7))
         if self.project.kind == "地图":
-            ttk.Label(box, text="地图已配置的模组会一并加载，世界类型和种子只影响新生成区块。",
+            themed.Label(box, text="地图已配置的模组会一并加载，世界类型和种子只影响新生成区块。",
                       wraplength=290).pack(anchor="w", pady=(0, 7))
-        scroll = ttk.Scrollbar(box)
+        scroll = themed.Scrollbar(box)
         scroll.pack(side="right", fill="y", padx=(4, 0))
         self.addon_table = CheckList(box, "附加包", lambda key: key in self.extra_ids, self.toggle_addon,
                                      height=1, yscrollcommand=scroll.set)
@@ -611,19 +855,19 @@ class GameTestDialog:
         self.addon_count.set(f"同时加载的附加包 · 已选 {len(self.extra_ids)} 个")
 
     def path_row(self, panel, name, variable, choose=None):
-        row = ttk.Frame(panel)
+        row = themed.Frame(panel)
         row.pack(fill="x", pady=4)
-        ttk.Label(row, text=name, width=14).pack(side="left")
+        themed.Label(row, text=name, width=14).pack(side="left")
         if choose:
-            ttk.Button(row, text="浏览…", command=choose).pack(side="right", padx=(8, 0))
-        ttk.Entry(row, textvariable=variable).pack(side="left", fill="x", expand=True)
+            themed.Button(row, text="浏览…", command=choose).pack(side="right", padx=(8, 0))
+        themed.Entry(row, textvariable=variable).pack(side="left", fill="x", expand=True)
 
     def build_game_picker(self, panel):
-        row = ttk.Frame(panel)
+        row = themed.Frame(panel)
         row.pack(fill="x", pady=4)
-        ttk.Label(row, text="游戏版本", width=14).pack(side="left")
-        ttk.Button(row, text="浏览…", command=self.choose_game).pack(side="right", padx=(8, 0))
-        self.game_choice = tk.StringVar(value="")
+        themed.Label(row, text="游戏版本", width=14).pack(side="left")
+        themed.Button(row, text="浏览…", command=self.choose_game).pack(side="right", padx=(8, 0))
+        self.game_choice = widgets.StringVar(value="")
         self.game_picker = dropdown(row, textvariable=self.game_choice)
         self.game_picker.pack(side="left", fill="x", expand=True)
         self.game_picker.bind("<<ComboboxSelected>>", self.select_game_version)
@@ -706,15 +950,11 @@ class GameTestDialog:
         self.window.after(100, self.finish)
 
     def run(self, executable, data_root, player, selected, debug, pycharm_port, world_options):
-        world = None
         try:
-            executable, world = prepare_game_test(self.project, executable, data_root, player, selected, debug,
-                                                  pycharm_port=pycharm_port, world_options=world_options,
-                                                  startup=self.startup)
-            session = start_game(executable, world, self.project.name, startup=self.startup)
+            session = prepare_and_start_game(self.project, executable, data_root, player, selected, debug,
+                                             pycharm_port, world_options, startup=self.startup)
         except (OSError, ValueError, KeyError, TypeError) as error:
-            detail = str(error) + (f"\n测试存档保存在 {world}" if world else "")
-            self.results.put((None, detail))
+            self.results.put((None, str(error)))
         else:
             self.results.put((session, None))
 

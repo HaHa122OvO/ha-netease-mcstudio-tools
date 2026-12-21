@@ -6,8 +6,8 @@ from queue import Empty, Queue
 import shutil
 import tempfile
 import threading
-import tkinter as tk
-from tkinter import ttk
+from bedrock_ui.qt_api import ui as widgets
+from bedrock_ui.qt_api import themed
 from uuid import UUID
 
 from bedrock_ui.dialogs import CenteredDialog, filedialog, messagebox
@@ -376,33 +376,33 @@ class ImportWindow:
         self.sources = {}
         self.results = Queue()
         self.busy = False
-        self.status = tk.StringVar(master=self.window)
-        self.panel = panel = ttk.Frame(self.window, padding=18)
+        self.status = widgets.StringVar(master=self.window)
+        self.panel = panel = themed.Frame(self.window, padding=18)
         panel.pack(fill="both", expand=True)
-        ttk.Label(panel, text=project.name, font=("Microsoft YaHei UI", 16, "bold")).pack(anchor="w")
-        ttk.Label(panel, text=str(project.folder), wraplength=610).pack(anchor="w", pady=(0, 10))
-        bar = ttk.Frame(panel)
+        themed.Label(panel, text=project.name, font=("Microsoft YaHei UI", 16, "bold")).pack(anchor="w")
+        themed.Label(panel, text=str(project.folder), wraplength=610).pack(anchor="w", pady=(0, 10))
+        bar = themed.Frame(panel)
         bar.pack(fill="x", pady=(0, 8))
-        self.add_button = ttk.Button(bar, text="从附加包选择…", command=self.show_addons)
+        self.add_button = themed.Button(bar, text="从附加包选择…", command=self.show_addons)
         self.add_button.pack(side="left", padx=(0, 8))
-        self.clear_pending_button = ttk.Button(bar, text="清空待导入", command=self.clear)
+        self.clear_pending_button = themed.Button(bar, text="清空待导入", command=self.clear)
         self.clear_pending_button.pack(side="left", padx=(0, 8))
-        self.clear_installed_button = ttk.Button(bar, text="清空已导入模组", command=self.clear_installed)
+        self.clear_installed_button = themed.Button(bar, text="清空已导入模组", command=self.clear_installed)
         self.clear_installed_button.pack(side="left")
-        footer = ttk.Frame(panel)
+        footer = themed.Frame(panel)
         footer.pack(side="bottom", fill="x", pady=(12, 0))
-        self.uuid_button = ttk.Button(footer, text="重新随机 UUID", command=self.randomize_uuids)
+        self.uuid_button = themed.Button(footer, text="重新随机 UUID", command=self.randomize_uuids)
         self.uuid_button.pack(side="left", padx=(0, 8))
-        ttk.Label(footer, textvariable=self.status).pack(side="left")
-        self.submit_button = ttk.Button(footer, text="导入并启用", command=self.submit)
+        themed.Label(footer, textvariable=self.status).pack(side="left")
+        self.submit_button = themed.Button(footer, text="导入并启用", command=self.submit)
         self.submit_button.pack(side="right")
-        self.close_button = ttk.Button(footer, text="关闭", command=self.close)
+        self.close_button = themed.Button(footer, text="关闭", command=self.close)
         self.close_button.pack(side="right", padx=6)
-        table_panel = ttk.Frame(panel)
+        table_panel = themed.Frame(panel)
         table_panel.pack(fill="both", expand=True)
-        scrollbar = ttk.Scrollbar(table_panel)
+        scrollbar = themed.Scrollbar(table_panel)
         scrollbar.pack(side="right", fill="y")
-        self.table = ttk.Treeview(table_panel, columns=("name", "kind", "state", "old", "new"), show="headings",
+        self.table = themed.Treeview(table_panel, columns=("name", "kind", "state", "old", "new"), show="headings",
                                   height=1, yscrollcommand=scrollbar.set)
         scrollbar.configure(command=self.table.yview)
         for column, title, width in (("name", "模组包", 220), ("kind", "类型", 70), ("state", "状态", 125),
@@ -415,24 +415,24 @@ class ImportWindow:
         self.window.show()
 
     def build_picker(self):
-        panel = ttk.Frame(self.window, padding=18)
-        ttk.Label(panel, text="选择本地附加包", font=("Microsoft YaHei UI", 16, "bold")).pack(anchor="w")
-        search = ttk.Frame(panel)
+        panel = themed.Frame(self.window, padding=18)
+        themed.Label(panel, text="选择本地附加包", font=("Microsoft YaHei UI", 16, "bold")).pack(anchor="w")
+        search = themed.Frame(panel)
         search.pack(fill="x", pady=10)
-        ttk.Label(search, text="搜索名称或 ID").pack(side="left", padx=(0, 8))
-        self.query = tk.StringVar()
-        self.search_entry = ttk.Entry(search, textvariable=self.query)
+        themed.Label(search, text="搜索名称或 ID").pack(side="left", padx=(0, 8))
+        self.query = widgets.StringVar()
+        self.search_entry = themed.Entry(search, textvariable=self.query)
         self.search_entry.pack(side="left", fill="x", expand=True)
-        footer = ttk.Frame(panel)
+        footer = themed.Frame(panel)
         footer.pack(side="bottom", fill="x", pady=(12, 0))
-        ttk.Button(footer, text="手动选择文件夹…", command=self.add_folder).pack(side="left")
-        ttk.Button(footer, text="添加选中项", command=self.add_selected).pack(side="right")
-        ttk.Button(footer, text="返回", command=self.show_config).pack(side="right", padx=6)
-        listing = ttk.Frame(panel)
+        themed.Button(footer, text="手动选择文件夹…", command=self.add_folder).pack(side="left")
+        themed.Button(footer, text="添加选中项", command=self.add_selected).pack(side="right")
+        themed.Button(footer, text="返回", command=self.show_config).pack(side="right", padx=6)
+        listing = themed.Frame(panel)
         listing.pack(fill="both", expand=True)
-        scrollbar = ttk.Scrollbar(listing)
+        scrollbar = themed.Scrollbar(listing)
         scrollbar.pack(side="right", fill="y")
-        self.addon_table = ttk.Treeview(listing, columns=("name", "date"), show="headings",
+        self.addon_table = themed.Treeview(listing, columns=("name", "date"), show="headings",
                                        selectmode="extended", height=1, yscrollcommand=scrollbar.set)
         self.addon_table.heading("name", text="附加包名称")
         self.addon_table.heading("date", text="修改日期")

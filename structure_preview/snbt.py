@@ -124,7 +124,7 @@ class SnbtReader:
 
     def list_value(self, depth):
         self.expect("[")
-        items = []
+        first = None
         tag = None
         if self.current in ARRAYS:
             prefix = self.current
@@ -133,29 +133,39 @@ class SnbtReader:
                 tag, member = ARRAYS[prefix]
                 self.next()
             else:
-                items.append(prefix)
-        if items and self.current != "]":
-            self.expect(",")
+                first = prefix
+        if tag is None:
+            if first is None and self.current == "]":
+                self.next()
+                return NbtList(END, [])
+            if first is None:
+                first = self.value(depth + 1)
+            member = tag_code(first)
+        items = array(FORMATS[member]) if member in FORMATS else []
+        if first is not None:
+            self.append_list_value(items, first, member, tag)
+            if self.current != "]":
+                self.expect(",")
         while self.current != "]":
             if len(items) >= MAX_BLOCKS:
                 self.fail("列表或数组超过结构格式支持的长度")
-            items.append(self.value(depth + 1))
+            self.append_list_value(items, self.value(depth + 1), member, tag)
             if self.current != ",":
                 break
             self.next()
         self.expect("]")
+        return NbtList(member, items) if tag is None else NbtTag(tag, items)
+
+    def append_list_value(self, items, value, member, tag):
         if tag is None:
-            member = tag_code(items[0]) if items else END
-            if any(tag_code(item) != member for item in items):
+            if tag_code(value) != member:
                 self.fail("同一个 NBT 列表的元素必须使用相同类型")
-            return NbtList(member, items)
+        elif not isinstance(value, NbtTag) or type(value.value) is not int:
+            self.fail("B、I、L 数组只支持整数")
         try:
-            if any(not isinstance(item, NbtTag) or type(item.value) is not int for item in items):
-                self.fail("B、I、L 数组只支持整数")
-            numbers = array(FORMATS[member], (item.value for item in items))
+            items.append(value.value if isinstance(items, array) else value)
         except OverflowError:
             self.fail("数组中的数值超出标签范围")
-        return NbtTag(tag, numbers)
 
     def read(self):
         result = self.value()
@@ -230,10 +240,10 @@ class StructureSource:
     text: str
 
     @classmethod
-    def open(cls, path, *, render=True):
+    def open(cls, path, *, render=True, wrap_arrays=False):
         original = file_bytes(path)
         name, root, tail = root_tag(raw_nbt(original), typed=True)
-        return cls(path, original, name, root, tail, format_snbt(root) if render else "")
+        return cls(path, original, name, root, tail, format_snbt(root, wrap_arrays=wrap_arrays) if render else "")
 
     def save(self, source):
         if source == self.text:
@@ -322,7 +332,7 @@ class BlockEntitySource:
     text: str
 
     @classmethod
-    def open(cls, path, position, *, render=True):
+    def open(cls, path, position, *, render=True, wrap_arrays=False):
         if (not isinstance(position, (list, tuple)) or len(position) != 3 or
                 any(type(value) is not int for value in position)):
             raise ValueError("局部坐标必须是三个整数 [x, y, z]")
@@ -335,7 +345,8 @@ class BlockEntitySource:
         if block is None or structure.block_entity_at(position) is None:
             raise ValueError("这个局部坐标没有方块实体 NBT")
         start, end, data = block_entity_span(raw, structure.index(position))
-        return cls(path, original, tuple(position), block.name, start, end, data, format_snbt(data) if render else "")
+        text = format_snbt(data, wrap_arrays=wrap_arrays) if render else ""
+        return cls(path, original, tuple(position), block.name, start, end, data, text)
 
     def save(self, source):
         if source == self.text:

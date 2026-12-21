@@ -2,14 +2,13 @@
 from copy import copy
 import os
 from pathlib import Path
-from queue import Empty, SimpleQueue
 import shutil
 import tempfile
-from tkinter import ttk
+from bedrock_ui.qt_api import themed
 import zipfile
 
-from PIL import Image
-import pystray
+from PySide6.QtGui import QIcon
+from PySide6.QtWidgets import QMenu, QSystemTrayIcon
 
 from bedrock_ui.dialogs import filedialog, messagebox
 
@@ -68,12 +67,11 @@ class DeveloperTools:
         self.window = ui.window
         self.tray = None
         self.tray_error = None
-        self.tray_actions = SimpleQueue()
-        row = ttk.Frame(panel)
+        row = themed.Frame(panel)
         row.pack(fill="x", pady=(0, 6))
-        self.clean_zip_button = ttk.Button(row, text="清理模组 ZIP", command=self.clean_zip)
+        self.clean_zip_button = themed.Button(row, text="清理模组 ZIP", command=self.clean_zip)
         self.clean_zip_button.pack(side="left", padx=(0, 6))
-        ttk.Button(row, text="最小化到托盘", command=self.hide).pack(side="left")
+        themed.Button(row, text="最小化到托盘", command=self.hide).pack(side="left")
 
     def clean_zip(self):
         if self.ui.busy:
@@ -105,42 +103,25 @@ class DeveloperTools:
     def start_tray(self):
         if self.tray is not None:
             return
-        try:
-            with Image.open(ICON) as image:
-                tray_image = image.convert("RGBA")
-            menu = pystray.Menu(
-                pystray.MenuItem("打开", lambda: self.tray_actions.put(self.show), default=True),
-                pystray.MenuItem("关闭", lambda: self.tray_actions.put(self.ui.close)),
-            )
-            self.tray = pystray.Icon("ha_19", tray_image, TITLE, menu)
-            self.tray_error = None
-            self.tray.run_detached(self.setup_tray)
-        except (OSError, RuntimeError) as error:
-            self.tray = None
-            self.tray_error = str(error)
-
-    def setup_tray(self, icon):
-        try:
-            if self.tray is icon:
-                icon.visible = True
-        except (OSError, RuntimeError, ValueError) as error:
-            self.tray_error = str(error)
-        finally:
-            # pystray 完成启动后才能调用 stop() 停止托盘。
-            if self.tray is not icon:
-                icon.stop()
-
-    def poll_tray(self):
-        try:
-            action = self.tray_actions.get_nowait()
-        except Empty:
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            self.tray_error = "系统托盘不可用"
             return
-        if not self.ui.closing:
-            action()
+        self.tray = QSystemTrayIcon(QIcon(str(ICON)), self.window)
+        self.tray.setToolTip(TITLE)
+        self.tray_menu = QMenu(self.window)
+        self.tray_menu.addAction("打开", self.show)
+        self.tray_menu.addAction("关闭", self.ui.close)
+        self.tray.setContextMenu(self.tray_menu)
+        self.tray.activated.connect(self.tray_activated)
+        self.tray.show()
+
+    def tray_activated(self, reason):
+        if reason == QSystemTrayIcon.DoubleClick and not self.ui.closing:
+            self.show()
 
     def hide(self):
         self.start_tray()
-        if self.tray is not None and self.tray.visible:
+        if self.tray is not None and self.tray.isVisible():
             self.window.withdraw()
         elif self.tray_error:
             messagebox.showerror("最小化到托盘", self.tray_error, parent=self.window)
@@ -152,4 +133,6 @@ class DeveloperTools:
     def stop(self):
         tray, self.tray = self.tray, None
         if tray is not None:
-            tray.stop()
+            tray.hide()
+            tray.deleteLater()
+            self.tray_menu.deleteLater()

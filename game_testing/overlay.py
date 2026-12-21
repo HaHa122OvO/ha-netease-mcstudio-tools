@@ -1,7 +1,10 @@
 "跟随菜单启动的测试游戏窗口显示外置调试工具栏"
+import ctypes
+from ctypes import wintypes
 from time import monotonic
-import tkinter as tk
-from tkinter import ttk
+from bedrock_ui.qt_api import ui as widgets
+from bedrock_ui.qt_api import themed
+from bedrock_ui.qt_core import Qt
 
 import pywintypes
 import win32api
@@ -24,6 +27,17 @@ POSITIONS = {label: (column, row) for row, labels in enumerate(POSITION_CHOICES)
              for column, label in enumerate(labels)}
 DEFAULT_POSITION = "右上"
 POSITION_SETTING = "game_overlay_position"
+USER32 = ctypes.WinDLL("user32", use_last_error=True)
+WINDOW_EVENT_PROC = ctypes.WINFUNCTYPE(
+    None, wintypes.HANDLE, wintypes.DWORD, wintypes.HWND, wintypes.LONG, wintypes.LONG,
+    wintypes.DWORD, wintypes.DWORD)
+USER32.SetWinEventHook.argtypes = (wintypes.DWORD, wintypes.DWORD, wintypes.HMODULE, WINDOW_EVENT_PROC,
+                                 wintypes.DWORD, wintypes.DWORD, wintypes.DWORD)
+USER32.SetWinEventHook.restype = wintypes.HANDLE
+USER32.UnhookWinEvent.argtypes = (wintypes.HANDLE,)
+USER32.UnhookWinEvent.restype = wintypes.BOOL
+USER32.GetDpiForWindow.argtypes = (wintypes.HWND,)
+USER32.GetDpiForWindow.restype = wintypes.UINT
 
 
 def save_overlay_position(path, position):
@@ -129,6 +143,7 @@ class GameOverlay:
         self.position, self.position_saved = (load_overlay_position(settings_file) if settings_file is not None
                                               else (DEFAULT_POSITION, True))
         self.window = None
+        self.popup = None
         self.hwnd = None
         self.panel_hwnd = None
         self.panel_bounds = None
@@ -138,14 +153,79 @@ class GameOverlay:
         self.expanded = False
         self.key_down = False
         self.bounds = None
-        owner.after(180, self.poll)
+        self.closed = False
+        self.event_job = None
+        self.needs_foreground_check = False
+        self.window_hooks = ()
+        self.event_callback = WINDOW_EVENT_PROC(self.on_window_event)
+        self.foreground_hook = self.watch_events(win32con.EVENT_SYSTEM_FOREGROUND, win32con.EVENT_SYSTEM_FOREGROUND)
+        self.poll_job = owner.after(180, self.poll)
+        owner.bind("<Destroy>", self.close, add="+")
+
+    def watch_events(self, first, last, pid=0):
+        return USER32.SetWinEventHook(first, last, None, self.event_callback, pid, 0,
+                                      win32con.WINEVENT_OUTOFCONTEXT)
+
+    def watch_game_window(self, pid):
+        self.window_hooks = (
+            self.watch_events(win32con.EVENT_SYSTEM_MINIMIZESTART, win32con.EVENT_SYSTEM_MINIMIZEEND, pid),
+            self.watch_events(win32con.EVENT_OBJECT_DESTROY, win32con.EVENT_OBJECT_LOCATIONCHANGE, pid),
+        )
+
+    def stop_watching_game(self):
+        for hook in self.window_hooks:
+            if hook:
+                USER32.UnhookWinEvent(hook)
+        self.window_hooks = ()
+
+    def on_window_event(self, _hook, event, hwnd, object_id, child_id, _thread, _timestamp):
+        if self.closed:
+            return
+        if event != win32con.EVENT_SYSTEM_FOREGROUND:
+            if not self.game_window or hwnd != self.game_window or object_id != win32con.OBJID_WINDOW or child_id:
+                return
+            if event not in (win32con.EVENT_OBJECT_LOCATIONCHANGE, win32con.EVENT_OBJECT_DESTROY,
+                             win32con.EVENT_OBJECT_HIDE, win32con.EVENT_OBJECT_SHOW,
+                             win32con.EVENT_SYSTEM_MINIMIZESTART, win32con.EVENT_SYSTEM_MINIMIZEEND):
+                return
+        if event != win32con.EVENT_OBJECT_LOCATIONCHANGE:
+            self.needs_foreground_check = True
+        if self.event_job is None:
+            self.event_job = self.owner.after_idle(self.handle_window_events)
+
+    def handle_window_events(self):
+        self.event_job = None
+        check_foreground, self.needs_foreground_check = self.needs_foreground_check, False
+        if check_foreground:
+            try:
+                self.update()
+            except pywintypes.error:
+                self.hide()
+        else:
+            self.reposition()
+
+    def close(self, _event=None):
+        if self.closed:
+            return
+        self.closed = True
+        self.stop_watching_game()
+        if self.foreground_hook:
+            USER32.UnhookWinEvent(self.foreground_hook)
+            self.foreground_hook = None
+        for job in (self.poll_job, self.event_job):
+            if job is not None:
+                self.owner.after_cancel(job)
+        if self.window is not None:
+            self.hide()
+            self.popup.destroy()
+            self.window.destroy()
 
     def new_window(self):
-        window = tk.Toplevel(self.owner)
+        # 独立工具窗口可随游戏显示，即使开发菜单已经最小化。
+        window = widgets.Toplevel()
+        window.setWindowFlags(Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.WindowDoesNotAcceptFocus)
+        window.setAttribute(Qt.WA_ShowWithoutActivating)
         window.withdraw()
-        window.overrideredirect(True)
-        window.attributes("-toolwindow", True)
-        window.attributes("-topmost", True)
         window.configure(bg=BG, highlightthickness=1, highlightbackground=RIM)
         return window
 
@@ -153,41 +233,40 @@ class GameOverlay:
         self.window = self.new_window()
         self.popup = self.new_window()
         self.fade = _Animation(self.popup)
-        icon = pixel_icon(self.window, "menu_threebars", 19) or pixel_icon(self.window, "gear", 19)
-        self.toggle = ttk.Button(self.window, text="" if icon else "≡", image=icon or "",
+        self.menu_icon = pixel_icon(self.window, "menu_threebars", 19) or pixel_icon(self.window, "gear", 19)
+        self.toggle = themed.Button(self.window, text="" if self.menu_icon else "≡", image=self.menu_icon or "",
                                  style="Icon.TButton", command=self.toggle_panel, takefocus=False)
         self.toggle.pack(fill="both", expand=True)
-        self.panel = tk.Frame(self.popup, bg=BG, padx=7, pady=6,
+        self.panel = widgets.Frame(self.popup, bg=BG, padx=7, pady=6,
                               highlightthickness=1, highlightbackground=EDGE)
         self.panel.pack(fill="both", expand=True)
         texture_frame(self.panel, "button_inside_dark")
-        tk.Label(self.panel, text="开发测试", bg=BG, fg=INK, anchor="w",
+        widgets.Label(self.panel, text="开发测试", bg=BG, fg=INK, anchor="w",
                  font=("Microsoft YaHei UI", 10, "bold")).pack(fill="x", pady=(0, 6))
         self.commands = []
         for action, label in (("reload", "热更脚本"), ("restart", "重载存档"),
                               (UI_RELOAD, UI_RELOAD_LABEL), *RENDER_RELOADS.items()):
-            button = ttk.Button(self.panel, text=label, takefocus=False,
+            button = themed.Button(self.panel, text=label, takefocus=False,
                                 command=lambda selected=action: self.tab.send("client", selected) if self.tab else None)
             button.pack(fill="x", pady=(0, 4))
             self.commands.append(button)
-        ttk.Button(self.panel, text="查看日志", command=self.open_logs, takefocus=False).pack(fill="x", pady=(0, 4))
-        self.position_button = ttk.Button(self.panel, command=self.toggle_positions, takefocus=False)
+        themed.Button(self.panel, text="查看日志", command=self.open_logs, takefocus=False).pack(fill="x", pady=(0, 4))
+        self.position_button = themed.Button(self.panel, command=self.toggle_positions, takefocus=False)
         self.position_button.pack(fill="x")
-        self.position_grid = ttk.Frame(self.panel)
+        self.position_grid = themed.Frame(self.panel)
         self.position_choices = {}
         for label, (column, row) in POSITIONS.items():
-            choice = ttk.Button(self.position_grid, text=label, width=5, padding=(4, 3), takefocus=False,
+            choice = themed.Button(self.position_grid, text=label, width=5, padding=(4, 3), takefocus=False,
                                 command=lambda selected=label: self.select_position(selected))
             choice.grid(row=row, column=column, sticky="ew", padx=1, pady=1)
             self.position_grid.columnconfigure(column, weight=1)
             self.position_choices[label] = choice
         self.update_position_choices()
-        self.status = tk.Label(self.panel, anchor="nw", justify="left", wraplength=164, bg=BG, fg=MUTED,
+        self.status = widgets.Label(self.panel, anchor="nw", justify="left", wraplength=164, bg=BG, fg=MUTED,
                                font=("Microsoft YaHei UI", 9), width=22, height=3)
         self.status.pack(fill="x", pady=(6, 0))
-        tk.Label(self.panel, text="Ctrl+Shift+F8 展开 / 收起", anchor="w", bg=BG, fg=MUTED,
+        widgets.Label(self.panel, text="Ctrl+Shift+F8 展开 / 收起", anchor="w", bg=BG, fg=MUTED,
                  font=("Microsoft YaHei UI", 8)).pack(fill="x", pady=(4, 0))
-        self.owner.update_idletasks()
         self.button_size = self.required_size(self.window)
         self.menu_size = self.required_size(self.popup)
         self.hwnd = self.window_handle(self.window)
@@ -256,7 +335,6 @@ class GameOverlay:
             self.position_grid.pack_forget()
         else:
             self.position_grid.pack(fill="x", before=self.status, pady=(4, 0))
-        self.popup.update_idletasks()
         self.menu_size = self.required_size(self.popup)
         self.reposition()
 
@@ -280,18 +358,20 @@ class GameOverlay:
         self.panel_bounds = None
         if self.position_grid.winfo_manager():
             self.position_grid.pack_forget()
-            self.popup.update_idletasks()
             self.menu_size = self.required_size(self.popup)
 
     def set_expanded(self, expanded, *, animate=True):
         if self.expanded == expanded and animate:
             return
         self.expanded = expanded
-        self.toggle.configure(text="×" if expanded else "≡")
+        icon = "" if expanded else self.menu_icon or ""
+        self.toggle.configure(text="×" if expanded else "" if icon else "≡", image=icon)
         if not expanded and not animate:
             self.hide_panel()
             return
         if expanded:
+            if self.tab is not None:
+                self.update_status()
             self.reposition()
         if self.tab is None:
             return
@@ -320,6 +400,7 @@ class GameOverlay:
             return
         self.set_expanded(False, animate=False)
         self.window.withdraw()
+        self.stop_watching_game()
         self.tab = self.game_window = self.bounds = None
         self.key_down = False
 
@@ -328,7 +409,8 @@ class GameOverlay:
                         for side, button in self.tab.debug_actions)
         state = ("!disabled",) if available else ("disabled",)
         for button in self.commands:
-            button.state(state)
+            if not button.instate(state):
+                button.state(state)
         status = self.tab.debug_status.get()
         if not self.position_saved:
             status += "\n按钮位置未保存"
@@ -343,38 +425,44 @@ class GameOverlay:
                 self.hide()
 
     def place_window(self):
+        if not win32gui.IsWindowVisible(self.game_window) or win32gui.IsIconic(self.game_window):
+            self.hide()
+            return
         _, _, width, height = win32gui.GetClientRect(self.game_window)
         if width <= 0 or height <= 0:
             self.hide()
             return
         left, top = win32gui.ClientToScreen(self.game_window, (0, 0))
         client = (left, top, width, height)
-        bounds = overlay_bounds(client, self.button_size, self.position)
+        scale = (USER32.GetDpiForWindow(self.game_window) or 96) / 96
+        size = tuple(round(value * scale) for value in self.button_size)
+        bounds = overlay_bounds(client, size, self.position)
         if bounds != self.bounds:
             self.hwnd = self.place_surface(self.window, self.hwnd, bounds)
             self.bounds = bounds
-        if self.expanded:
-            self.update_status()
-        if self.expanded or self.popup.state() != "withdrawn":
-            bounds = panel_bounds(client, self.bounds, self.menu_size, self.position)
+        if self.expanded or self.popup.isVisible():
+            size = tuple(round(value * scale) for value in self.menu_size)
+            bounds = panel_bounds(client, self.bounds, size, self.position)
             if bounds != self.panel_bounds:
                 self.panel_hwnd = self.place_surface(self.popup, self.panel_hwnd, bounds, layered=True)
                 self.panel_bounds = bounds
 
     def place_surface(self, widget, hwnd, bounds, *, layered=False):
-        x, y, width, height = bounds
-        widget.geometry(f"{width}x{height}+{x}+{y}")
-        if widget.state() == "withdrawn":
+        flags = win32con.SWP_NOACTIVATE | win32con.SWP_NOOWNERZORDER
+        above = self.hwnd if layered else win32con.HWND_TOPMOST
+        if not widget.isVisible():
+            # HWND 坐标与游戏客户区都来自 Win32，避免 Qt 逻辑坐标在高 DPI 下偏移。
+            win32gui.SetWindowPos(hwnd, above, *bounds, flags)
             if layered:
-                self.apply_window_style(hwnd, layered=True)
                 win32gui.SetLayeredWindowAttributes(hwnd, 0, round(self.panel_opacity * 255), win32con.LWA_ALPHA)
             widget.deiconify()
             hwnd = self.window_handle(widget)
             self.apply_window_style(hwnd, layered=layered)
             if layered:
                 win32gui.SetLayeredWindowAttributes(hwnd, 0, round(self.panel_opacity * 255), win32con.LWA_ALPHA)
-            flags = win32con.SWP_NOACTIVATE | win32con.SWP_NOOWNERZORDER
-            win32gui.SetWindowPos(hwnd, self.hwnd if layered else win32con.HWND_TOPMOST, *bounds, flags)
+        else:
+            flags |= win32con.SWP_NOZORDER
+        win32gui.SetWindowPos(hwnd, above, *bounds, flags)
         return hwnd
 
     def update(self):
@@ -389,15 +477,25 @@ class GameOverlay:
         if tab is not self.tab or game_window != self.game_window:
             self.hide()
             self.tab, self.game_window = tab, game_window
+            self.watch_game_window(tab.session.process.pid)
+            self.reposition()
+        elif not self.window_hooks or not self.window_hooks[-1]:
+            self.reposition()
+        if self.tab is None:
+            return
         if down and not self.key_down:
             self.set_expanded(not self.expanded)
         self.key_down = down
-        self.reposition()
+        if self.expanded:
+            self.update_status()
 
     def poll(self):
+        self.poll_job = None
+        if self.closed:
+            return
         try:
             self.update()
         except pywintypes.error:
             # 游戏窗口在切换显示模式或退出时可能刚好失效
             self.hide()
-        self.owner.after(55 if self.tab is not None else 180, self.poll)
+        self.poll_job = self.owner.after(55 if self.tab is not None else 180, self.poll)

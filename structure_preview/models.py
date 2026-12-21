@@ -137,15 +137,17 @@ def numeric_vector(value, default=(0, 0, 0)):
     return default
 
 
+@lru_cache(maxsize=512)
+def rotation_terms(rotation):
+    return tuple((cos(angle), sin(angle)) for angle in map(radians, rotation))
+
+
 def rotate(point, pivot, rotation):
     x, y, z = (a-b for a,b in zip(point, pivot))
-    angles = [radians(angle) for angle in rotation]
-    a, b = cos(angles[0]), sin(angles[0])
+    (a, b), (c, d), (e, f) = rotation_terms(rotation)
     y, z = y*a-z*b, y*b+z*a
-    a, b = cos(angles[1]), sin(angles[1])
-    x, z = x*a+z*b, -x*b+z*a
-    a, b = cos(angles[2]), sin(angles[2])
-    x, y = x*a-y*b, x*b+y*a
+    x, z = x*c+z*d, -x*d+z*c
+    x, y = x*e-y*f, x*f+y*e
     return tuple(a+b for a,b in zip((x,y,z),pivot))
 
 
@@ -268,13 +270,28 @@ class StaticModels:
             if yaw is None:
                 value = states.get("direction", states.get("facing_direction"))
                 yaw = ((int(value)*90) % 360 if type(value) is int else 0)
+        turn_with_yaw = (turn[0], turn[1]+yaw, turn[2])
+        poses = {}
+        # 骨骼和动画姿势对本次渲染的全部顶点相同，只计算一次。
+        for member, holder in bones.items():
+            pivot = numeric_vector(holder.get("pivot"))
+            rotation = numeric_vector(holder.get("rotation"))
+            translation = (0,0,0)
+            scaling = (1,1,1)
+            for animation in anims:
+                channel = animation.get("bones", {}).get(member,{})
+                rotation = tuple(a+b for a,b in zip(rotation,sample(channel.get("rotation"),self.time,(0,0,0))))
+                translation = tuple(a+b for a,b in zip(translation,sample(channel.get("position"),self.time,(0,0,0))))
+                scaling = tuple(a*b for a,b in zip(scaling,sample(channel.get("scale"),self.time,(1,1,1))))
+            poses[member] = pivot, rotation, translation, scaling
         faces = []
         for bone_name, bone in bones.items():
-            chain = []
+            parents = []
             current = bone_name
-            while current in bones and current not in chain:
-                chain.append(current)
+            while current in bones and current not in parents:
+                parents.append(current)
                 current = bones[current].get("parent")
+            chain = [poses[member] for member in parents]
             for cube in bone.get("cubes", []):
                 x,y,z = numeric_vector(cube.get("origin"))
                 w,h,d = numeric_vector(cube.get("size"))
@@ -283,6 +300,9 @@ class StaticModels:
                     inflation = 0
                 bounds = (x-inflation,y-inflation,z-inflation,x+w+inflation,y+h+inflation,z+d+inflation)
                 coords = uv_rects(cube.get("uv"), (w,h,d), cube.get("mirror",bone.get("mirror",False)))
+                cube_pivot = numeric_vector(cube.get("pivot"), poses[bone_name][0])
+                cube_rotation = numeric_vector(cube.get("rotation"))
+                transformed = {}
                 for side,key in enumerate(DIRECTIONS):
                     if key not in coords:
                         continue
@@ -293,24 +313,14 @@ class StaticModels:
                     uv = ((u,v+dv),(u,v),(u+du,v),(u+du,v+dv)) if side not in (2,3) else (
                         (u,v),(u,v+dv),(u+du,v+dv),(u+du,v))
                     for (s,t), vertex in zip(uv,face_vertices(bounds,side)):
-                        point = rotate(vertex,numeric_vector(cube.get("pivot"),numeric_vector(bone.get("pivot"))),
-                                       numeric_vector(cube.get("rotation")))
-                        for member in chain:
-                            holder = bones[member]
-                            pivot = numeric_vector(holder.get("pivot"))
-                            rotation = numeric_vector(holder.get("rotation"))
-                            translation = (0,0,0)
-                            scaling = (1,1,1)
-                            for animation in anims:
-                                channel = animation.get("bones", {}).get(member,{})
-                                rotation = tuple(a+b for a,b in zip(rotation,sample(channel.get("rotation"),self.time,(0,0,0))))
-                                translation = tuple(a+b for a,b in zip(translation,sample(channel.get("position"),self.time,(0,0,0))))
-                                scaling = tuple(a*b for a,b in zip(scaling,sample(channel.get("scale"),self.time,(1,1,1))))
-                            point = tuple((p-a)*b+a for p,a,b in zip(point,pivot,scaling))
-                            point = tuple(a+b for a,b in zip(rotate(point,pivot,rotation),translation))
-                        point = tuple(a*b/16 for a,b in zip(point,scale))
-                        point = rotate(point,(0,0,0),(turn[0],turn[1]+yaw,turn[2]))
-                        point = tuple(a+b+c for a,b,c in zip(point,shift,(0.5,0,0.5)))
-                        vertices.append((s/width,t/height,*point))
+                        if vertex not in transformed:
+                            point = rotate(vertex, cube_pivot, cube_rotation)
+                            for pivot, rotation, translation, scaling in chain:
+                                point = tuple((p-a)*b+a for p,a,b in zip(point,pivot,scaling))
+                                point = tuple(a+b for a,b in zip(rotate(point,pivot,rotation),translation))
+                            point = tuple(a*b/16 for a,b in zip(point,scale))
+                            point = rotate(point,(0,0,0),turn_with_yaw)
+                            transformed[vertex] = tuple(a+b+c for a,b,c in zip(point,shift,(0.5,0,0.5)))
+                        vertices.append((s/width,t/height,*transformed[vertex]))
                     faces.append((material,side,vertices))
         return tuple(faces)

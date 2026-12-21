@@ -3,10 +3,11 @@ import csv
 from datetime import date, timedelta
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-import tkinter as tk
-from tkinter import ttk
+from bedrock_ui.qt_api import ui as widgets
+from bedrock_ui.qt_api import themed
 
-from PIL import Image, ImageTk
+from PIL import Image
+from bedrock_ui.qt_api import pil_pixmap
 
 from creator_platform.channels import detail_dialog, records_table
 from creator_platform.layout import (BACKGROUND, MUTED, SURFACE,
@@ -95,7 +96,7 @@ def profile_rows(data):
     )
 
 
-class ProfilePage(tk.Frame):
+class ProfilePage(widgets.Frame):
     def __init__(self, parent, submit, signed_in):
         super().__init__(parent, bg=BACKGROUND)
         self.submit, self.signed_in = submit, signed_in
@@ -126,11 +127,11 @@ class ProfilePage(tk.Frame):
         for title, rows in sections:
             if not rows:
                 continue
-            card = tk.Frame(self.scroller.body, bg=SURFACE, padx=15, pady=12)
+            card = widgets.Frame(self.scroller.body, bg=SURFACE, padx=15, pady=12)
             card.pack(fill="x", pady=(0, 10))
             label(card, title, size=13, bold=True).pack(fill="x", pady=(0, 7))
             for name, value in rows:
-                row = tk.Frame(card, bg=SURFACE)
+                row = widgets.Frame(card, bg=SURFACE)
                 row.pack(fill="x", pady=4)
                 label(row, name, size=9, color=MUTED, width=15).pack(side="left", anchor="n")
                 field = label(row, value, wraplength=550)
@@ -173,7 +174,7 @@ def export_rows(path, columns, rows):
             temp.unlink(missing_ok=True)
 
 
-class InsightsPage(tk.Frame):
+class InsightsPage(widgets.Frame):
     def __init__(self, parent, start_request, signed_in, client):
         super().__init__(parent, bg=BACKGROUND)
         self.start_request, self.signed_in, self.client = start_request, signed_in, client
@@ -183,7 +184,7 @@ class InsightsPage(tk.Frame):
         bar = heading(self, "数据分析与收益", "按日期和作品查询下载、订单与退款")
         self.export = button(bar, "导出 CSV…", self.save_csv, quiet=True)
         self.export.pack(side="right")
-        filters = tk.Frame(self, bg=SURFACE, padx=10, pady=8)
+        filters = widgets.Frame(self, bg=SURFACE, padx=10, pady=8)
         filters.pack(fill="x", pady=(0, 8))
         self.platform = filter_choice(filters, "平台", STAT_PLATFORMS, 8, style="Portal.TCombobox")
         self.mode = filter_choice(filters, "统计项目", STAT_MODES, 12, style="Portal.TCombobox")
@@ -193,17 +194,17 @@ class InsightsPage(tk.Frame):
         self.query = self.entry(filters, "作品名称或编号（可留空）", "", 12, expand=True)
         self.run = button(filters, "查询数据", self.refresh, primary=True)
         self.run.pack(side="right", anchor="s")
-        self.result = tk.Frame(self, bg=BACKGROUND)
+        self.result = widgets.Frame(self, bg=BACKGROUND)
         self.result.pack(fill="both", expand=True)
         self.message = label(self, color=MUTED)
         self.message.pack(fill="x", pady=(8, 0))
         self.clear()
 
     def entry(self, parent, title, value, width, *, expand=False):
-        group = tk.Frame(parent, bg=parent.cget("bg"))
+        group = widgets.Frame(parent, bg=parent.cget("bg"))
         group.pack(side="left", padx=(0, 7), fill="x", expand=expand)
         label(group, title, color=MUTED, size=9).pack(anchor="w", pady=(0, 3))
-        widget = ttk.Entry(group, width=width, style="Portal.TEntry")
+        widget = themed.Entry(group, width=width, style="Portal.TEntry")
         widget.insert(0, value)
         widget.pack(fill="x")
         widget.bind("<Return>", lambda _: self.refresh())
@@ -326,7 +327,7 @@ class InsightsPage(tk.Frame):
                 self.message.configure(text=f"已导出 {Path(path).name}")
 
 
-class RankingPage(tk.Frame):
+class RankingPage(widgets.Frame):
     limit = 30
     thumbnail_size = 32
 
@@ -341,14 +342,14 @@ class RankingPage(tk.Frame):
         self.criteria = None
         self.has_next = False
         heading(self, "作品榜单", "查看平台榜单与作品介绍")
-        filters = tk.Frame(self, bg=SURFACE, padx=10, pady=8)
+        filters = widgets.Frame(self, bg=SURFACE, padx=10, pady=8)
         filters.pack(fill="x", pady=(0, 8))
         self.board = filter_choice(filters, "榜单", RANK_TYPES, 15, style="Portal.TCombobox")
         self.kind = filter_choice(filters, "资源类别", RANK_KINDS, style="Portal.TCombobox")
         self.board.bind("<<ComboboxSelected>>", self.refresh)
         self.kind.bind("<<ComboboxSelected>>", self.refresh)
         button(filters, "刷新榜单", self.refresh, primary=True).pack(side="right", anchor="s")
-        footer = tk.Frame(self, bg=BACKGROUND)
+        footer = widgets.Frame(self, bg=BACKGROUND)
         footer.pack(side="bottom", fill="x", pady=(8, 0))
         self.info = label(footer, color=MUTED)
         self.info.pack(side="left")
@@ -398,7 +399,7 @@ class RankingPage(tk.Frame):
             if image is not None:
                 tile = Image.new("RGBA", (self.thumbnail_size, self.thumbnail_size))
                 tile.paste(image, ((tile.width - image.width) // 2, (tile.height - image.height) // 2))
-                photo = ImageTk.PhotoImage(tile, master=self)
+                photo = pil_pixmap(tile, master=self)
                 self.thumbnails[iid] = photo
                 self.table.item(iid, image=photo)
         if self.thumbnail_jobs:

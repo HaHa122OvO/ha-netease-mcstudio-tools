@@ -1,17 +1,23 @@
 "作品资源包中的结构浏览、方块拾取和视图导出。"
+import json
 from pathlib import Path
 from queue import Empty, Queue
 from threading import Thread
-import tkinter as tk
-from tkinter import filedialog, ttk
+from bedrock_ui.qt_api import ui as widgets
+from bedrock_ui.qt_api import filedialog, themed
 
-from PIL import Image, ImageTk
+from PIL import Image
+from bedrock_ui.qt_api import pil_pixmap
 
 from bedrock_ui.collections import ScrollList
-from bedrock_ui.dialogs import CenteredDialog, messagebox
+from bedrock_ui.dialogs import CenteredDialog, ask_text, messagebox
+from bedrock_ui.skin import PixelMenu
+from bedrock_ui.syntax_text import SyntaxText
 from bedrock_ui.theme import BG, CARD, FIELD, FONT, INK, MUTED
-from bedrock_ui.widgets import button, dropdown, text_input
+from bedrock_ui.widgets import button, dropdown, slider, text_input
 from desktop_tools.project_file_backup import backup_project_file, list_project_file_backups, restore_project_file
+from desktop_tools.structure_images import image_bytes, save_png
+from desktop_tools.structure_tools import invoke as run_structure_tool
 from json_ui_editor.model import safe_files
 from mod_editor.documents import _pack_roots
 
@@ -19,7 +25,7 @@ from .nbt import read_structure
 from .snbt import BlockEntitySource, StructureSource
 from .source_dialog import StructureSourceDialog
 from .scene import DIRECTIONS, create_scene
-from .render import VIEWS, view_sheet
+from .render import VIEWS, render_captures
 from .viewport import StructureViewport
 
 FACES = ("东", "西", "顶", "底", "南", "北")
@@ -27,7 +33,7 @@ SECTIONS = ("完整结构", "掀屋顶 · Y", "切东侧 · X", "切南侧 · Z"
 SECTION_AXES = dict(zip(SECTIONS[1:], (1, 0, 2)))
 
 
-class StructureEditor(tk.Frame):
+class StructureEditor(widgets.Frame):
     def __init__(self, owner, project, on_close, show_mode):
         super().__init__(owner, bg=BG)
         self.project = project
@@ -35,93 +41,99 @@ class StructureEditor(tk.Frame):
         self.on_close = on_close
         self.files, self.rows = (), {}
         self.questions = Queue()
+        self.export_results = Queue()
+        self.exporting = False
         self.generation = 0
         self.pending = None
         self.loading = False
         self.path = self.scene_path = None
         self.nbt_selection = None
-        self.status = tk.StringVar(self, "正在读取结构目录…")
-        self.details = tk.StringVar(self, "点击模型上的方块查看坐标和材质。")
-        self.term = tk.StringVar(self)
+        self.status = widgets.StringVar(self, "正在读取结构目录…")
+        self.details = widgets.StringVar(self, "点击模型上的方块查看坐标和材质。")
+        self.term = widgets.StringVar(self)
         self.build(project.name, show_mode)
         self.timer = self.after(70, self.poll)
         self.bind("<Destroy>", self.stop, add="+")
         self.submit("files", self.scan)
 
     def build(self, name, show_mode):
-        toolbar = tk.Frame(self, bg=BG, padx=9, pady=6)
+        toolbar = widgets.Frame(self, bg=BG, padx=9, pady=6)
         toolbar.pack(fill="x")
         button(toolbar, "‹ 作品库", self.on_close).pack(side="left", padx=(0, 8))
         for label, mode in (("模组配置", "mod"), ("JSON UI", "ui"), ("结构预览", "structure")):
             button(toolbar, label, lambda mode=mode: show_mode(mode),
                    style="CategorySelected.TButton" if mode == "structure" else "Category.TButton").pack(side="left", padx=2)
-        tk.Label(toolbar, text=name, width=1, anchor="w", bg=BG, fg=INK, font=(FONT, 11)).pack(side="left", fill="x", expand=True, padx=8)
+        widgets.Label(toolbar, text=name, width=1, anchor="w", bg=BG, fg=INK, font=(FONT, 11)).pack(side="left", fill="x", expand=True, padx=8)
         self.export_sheet = button(toolbar, "导出三视图…", lambda: self.export(True), state="disabled")
         self.export_sheet.pack(side="right", padx=2)
         self.export_image = button(toolbar, "导出当前视角…", lambda: self.export(False), state="disabled")
         self.export_image.pack(side="right", padx=2)
         self.source_button = button(toolbar, "编辑源文件…", self.open_structure_source, state="disabled")
         self.source_button.pack(side="right", padx=2)
-        work = tk.PanedWindow(self, bg=BG, bd=0, sashwidth=7)
+        self.tools_button = button(toolbar, "结构工具…", self.open_structure_tools, state="disabled")
+        self.tools_button.pack(side="right", padx=2)
+        work = widgets.PanedWindow(self, bg=BG, bd=0, sashwidth=7)
         work.pack(fill="both", expand=True, padx=7, pady=4)
-        navigator = tk.Frame(work, bg=CARD)
-        center = tk.Frame(work, bg=FIELD)
-        peek = tk.Frame(work, bg=CARD)
+        navigator = widgets.Frame(work, bg=CARD)
+        center = widgets.Frame(work, bg=FIELD)
+        peek = widgets.Frame(work, bg=CARD)
         work.add(navigator, minsize=170, width=248, stretch="never")
         work.add(center, minsize=240, width=580, stretch="always")
         work.add(peek, minsize=165, width=252, stretch="never")
 
-        tk.Label(navigator, text="行为包结构", bg=CARD, fg=INK, font=(FONT, 11, "bold"), padx=7, anchor="w").pack(fill="x", pady=4)
+        widgets.Label(navigator, text="行为包结构", bg=CARD, fg=INK, font=(FONT, 11, "bold"), padx=7, anchor="w").pack(fill="x", pady=4)
         text_input(navigator, textvariable=self.term, search=True).pack(fill="x", padx=6, pady=4)
-        area = tk.Frame(navigator, bg=CARD)
+        area = widgets.Frame(navigator, bg=CARD)
         area.pack(fill="both", expand=True, padx=6, pady=4)
-        self.tree = ttk.Treeview(area, show="tree", selectmode="browse")
-        bar = ttk.Scrollbar(area, command=self.tree.yview)
+        self.tree = themed.Treeview(area, show="tree", selectmode="browse")
+        bar = themed.Scrollbar(area, command=self.tree.yview)
         self.tree.configure(yscrollcommand=bar.set)
         bar.pack(side="right", fill="y")
         self.tree.pack(fill="both", expand=True)
         self.tree.bind("<<TreeviewSelect>>", self.selected_file)
         self.term.trace_add("write", lambda *_: self.render_files())
-        backups = ttk.Frame(navigator)
+        backups = themed.Frame(navigator)
         backups.pack(fill="x", padx=6, pady=(0, 5))
         self.backup_button = button(backups, "备份文件", self.backup_selected, state="disabled")
         self.backup_button.pack(side="left", fill="x", expand=True, padx=(0, 3))
         self.restore_button = button(backups, "还原备份…", self.show_backups)
         self.restore_button.pack(side="left", fill="x", expand=True)
 
-        controls = tk.Frame(center, bg=CARD, padx=5, pady=4)
+        controls = widgets.Frame(center, bg=CARD, padx=5, pady=4)
         controls.pack(fill="x")
         button(controls, "重置", lambda: self.viewport.reset(), style="Icon.TButton").pack(side="left", padx=2)
         for title, (yaw, pitch) in VIEWS:
             button(controls, title, lambda yaw=yaw, pitch=pitch: self.viewport.orientation(yaw, pitch),
                    style="Icon.TButton").pack(side="left", padx=2)
-        sections = tk.Frame(center, bg=CARD, padx=5, pady=4)
+        sections = widgets.Frame(center, bg=CARD, padx=5, pady=4)
         sections.pack(fill="x")
         self.section_mode = dropdown(sections, values=SECTIONS, width=15, state="disabled")
         self.section_mode.current(0)
         self.section_mode.pack(side="left", padx=(0, 5))
         self.section_mode.bind("<<ComboboxSelected>>", self.choose_section)
-        self.section_depth = ttk.Scale(sections, orient="horizontal", from_=1, to=1,
-                                       command=self.update_section, state="disabled")
+        self.section_controls = widgets.Frame(sections, bg=CARD)
+        widgets.Label(self.section_controls, text="剖切深度", bg=CARD, fg=INK, font=(FONT, 9)).pack(side="left", padx=5)
+        self.section_depth = slider(self.section_controls, minimum=1, maximum=1,
+                                    command=self.update_section, state="disabled")
         self.section_depth.pack(side="left", fill="x", expand=True, padx=4)
-        self.section_status = tk.Label(sections, text="", bg=CARD, fg=INK, font=(FONT, 9), width=14)
+        self.section_status = widgets.Label(self.section_controls, text="", bg=CARD, fg=INK, font=(FONT, 9), width=14)
         self.section_status.pack(side="right")
         self.viewport = StructureViewport(center, self.inspect, self.show_failure)
         self.viewport.pack(fill="both", expand=True)
-        tk.Label(center, text="左键拖动旋转 · 右键拖动平移 · 滚轮缩放 · 单击查看方块",
+        widgets.Label(center, text="左键拖动旋转 · 右键拖动平移 · 滚轮缩放 · 单击查看方块",
                  bg=FIELD, fg=MUTED, font=(FONT, 9), padx=4).pack(fill="x")
-        tk.Label(peek, text="方块信息", bg=CARD, fg=INK, font=(FONT, 11, "bold"), padx=7, anchor="w").pack(fill="x", pady=5)
-        self.detail_label = tk.Label(peek, textvariable=self.details, bg=CARD, fg=INK, font=(FONT, 10),
+        widgets.Label(peek, text="方块信息", bg=CARD, fg=INK, font=(FONT, 11, "bold"), padx=7, anchor="w").pack(fill="x", pady=5)
+        self.detail_label = widgets.Label(peek, textvariable=self.details, bg=CARD, fg=INK, font=(FONT, 10),
                                      anchor="w", justify="left", padx=7, pady=4)
         self.detail_label.pack(fill="x")
         peek.bind("<Configure>", lambda event: self.detail_label.configure(wraplength=max(85, event.width - 16)))
-        self.tiles = tk.Frame(peek, bg=CARD)
+        self.tiles = widgets.Frame(peek, bg=CARD)
         self.tiles.pack(fill="x", padx=5, pady=5)
         self.nbt_button = button(peek, "编辑方块实体 NBT…", self.show_block_nbt, state="disabled")
         self.nbt_button.pack(fill="x", padx=6, pady=(3, 0))
-        self.nbt_hint = tk.Label(peek, bg=CARD, fg=MUTED, font=(FONT, 9), anchor="w", padx=7)
+        self.nbt_hint = widgets.Label(peek, bg=CARD, fg=MUTED, font=(FONT, 9), anchor="w", padx=7)
         self.nbt_hint.pack(fill="x", pady=4)
-        tk.Label(self, textvariable=self.status, bg=BG, fg=MUTED, font=(FONT, 9), anchor="w", padx=8).pack(fill="x", pady=3)
+        widgets.Label(self, textvariable=self.status, bg=BG, fg=MUTED, font=(FONT, 9), anchor="w", padx=8).pack(fill="x", pady=3)
 
     def scan(self):
         records = []
@@ -138,6 +150,8 @@ class StructureEditor(tk.Frame):
         def work():
             try:
                 self.questions.put((request, operation, task()))
+            except MemoryError:
+                self.questions.put((request, "error", "可用内存不足，无法处理此结构"))
             except (OSError, ValueError, RuntimeError, TypeError, OverflowError, EOFError) as error:
                 self.questions.put((request, "error", str(error)))
 
@@ -168,8 +182,10 @@ class StructureEditor(tk.Frame):
         self.pending = path
         self.backup_button.state(("!disabled",))
         self.section_mode.state(("disabled",))
+        self.section_controls.pack_forget()
         self.section_depth.state(("disabled",))
         self.source_button.state(("disabled",))
+        self.tools_button.state(("disabled",))
         self.inspect(None)
         self.export_image.state(("disabled",))
         self.export_sheet.state(("disabled",))
@@ -180,9 +196,10 @@ class StructureEditor(tk.Frame):
     def load_pending(self):
         path, self.pending = self.pending, None
         folder = self.folder
-        self.submit("scene", lambda: create_scene(read_structure(path), folder))
+        self.submit("scene", lambda: create_scene(read_structure(path), folder, render_custom_models=True))
 
     def poll(self):
+        self.poll_export()
         try:
             generation, operation, result = self.questions.get_nowait()
         except Empty:
@@ -218,13 +235,12 @@ class StructureEditor(tk.Frame):
                         self.section_mode.current(0)
                         self.choose_section()
                         self.source_button.state(("!disabled",))
+                        self.tools_button.state(("!disabled",))
                         size = " × ".join(str(part) for part in result.structure.size)
                         missing = len(result.materials.missing)
                         self.status.set(f"{self.path.name} · {size} · {result.count} 个方块" +
                                         (f" · {missing} 种贴图未解析" if missing else ""))
-                        if not self.viewport.broken:
-                            self.export_image.state(("!disabled",))
-                            self.export_sheet.state(("!disabled",))
+                        self.update_export_buttons()
                 elif operation == "backup":
                     self.status.set(f"已备份 · {result['backup_file']}")
                 elif operation == "backup_list":
@@ -252,9 +268,19 @@ class StructureEditor(tk.Frame):
                         title="编辑方块实体 NBT", detail=f"{result.path.name} · {result.block_name} · {result.position} · SNBT")
                     dialog.show()
                     dialog.editor.focus_set()
+                elif operation == "tool_result":
+                    title, source = result
+                    self.status.set(f"{title} · 已完成")
+                    self.show_tool_result(title, source)
+                elif operation == "transform":
+                    if result["changed"]:
+                        self.reload_saved_structure()
+                    else:
+                        self.status.set("结构内容没有变化")
                 else:
                     if self.path and self.path == self.scene_path:
                         self.source_button.state(("!disabled",))
+                        self.tools_button.state(("!disabled",))
                         if self.nbt_selection:
                             self.nbt_button.state(("!disabled",))
                         self.status.set(result)
@@ -266,11 +292,13 @@ class StructureEditor(tk.Frame):
         scene = self.viewport.scene
         axis = SECTION_AXES.get(self.section_mode.get())
         if axis is None or scene is None:
+            self.section_controls.pack_forget()
             self.section_depth.state(("disabled",))
             self.section_status.configure(text="")
             self.viewport.set_section()
             return
         extent = scene.structure.size[axis]
+        self.section_controls.pack(side="left", fill="x", expand=True)
         self.section_depth.configure(from_=0, to=extent)
         self.section_depth.state(("!disabled",))
         value = max(1, extent // 2)
@@ -306,7 +334,7 @@ class StructureEditor(tk.Frame):
         dialog = CenteredDialog(owner, "还原结构文件")
         dialog.geometry("660x375")
         dialog.bind("<Escape>", lambda _: dialog.dismiss())
-        panel = ttk.Frame(dialog, padding=12)
+        panel = themed.Frame(dialog, padding=12)
         panel.pack(fill="both", expand=True)
         listing = ScrollList(panel, (("备份时间", 235), ("文件大小", 92), ("结构文件", 274)))
         listing.pack(fill="both", expand=True)
@@ -314,7 +342,7 @@ class StructureEditor(tk.Frame):
             listing.table.insert("", "end", iid=backup_id, values=(item["created_at"][:19].replace("T", " ") + " UTC",
                                                                   f"{item['size']:,} B", item["path"]))
         listing.table.selection_set(next(iter(versions)))
-        footer = ttk.Frame(panel)
+        footer = themed.Frame(panel)
         footer.pack(fill="x", pady=(8, 0))
 
         def restore():
@@ -336,11 +364,76 @@ class StructureEditor(tk.Frame):
         path = self.path
         self.source_button.state(("disabled",))
         self.status.set(f"正在格式化结构 NBT · {path.name}")
-        self.submit("source", lambda: StructureSource.open(path))
+        self.submit("source", lambda: StructureSource.open(path, wrap_arrays=True))
+
+    def open_structure_tools(self):
+        if self.loading or not self.path or self.path != self.scene_path:
+            return
+        menu = PixelMenu(self.tools_button)
+        for label, tool in (("查看结构信息", "get_structure_info"), ("查看方块调色板", "get_structure_palette"),
+                            ("校验结构", "validate_structure"), ("查找方块…", "find_structure_blocks")):
+            menu.add_command(label, lambda label=label, tool=tool: self.inspect_structure(label, tool))
+        menu.add_separator()
+        for label, options in (("旋转 90°", {"rotation": 90}), ("旋转 180°", {"rotation": 180}),
+                               ("旋转 270°", {"rotation": 270}), ("沿 X 镜像", {"mirror": "x"}),
+                               ("沿 Z 镜像", {"mirror": "z"})):
+            menu.add_command(label + "…", lambda label=label, options=options: self.transform_structure(label, options))
+        menu.popup(self.tools_button.winfo_rootx(), self.tools_button.winfo_rooty() + self.tools_button.winfo_height())
+
+    def inspect_structure(self, title, tool):
+        args = {"path": self.path.relative_to(self.folder).as_posix()}
+        if tool == "find_structure_blocks":
+            name = ask_text(title, "输入方块标识，例如 minecraft:chest", parent=self)
+            if not name or not name.strip():
+                return
+            args.update(filter=name.strip(), limit=120)
+        if tool == "validate_structure":
+            args["limit"] = 100
+        self.status.set(f"正在{title.rstrip('…')} · {self.path.name}")
+
+        def read():
+            result = run_structure_tool(self.project, tool, args)
+            if len(result.get("palette", ())) > 120:
+                result["palette_total"] = len(result["palette"])
+                result["palette"] = result["palette"][:120]
+            if isinstance(result.get("statistics"), dict):
+                result["statistics"].pop("palette", None)
+            return title, json.dumps(result, ensure_ascii=False, indent=2)
+
+        self.submit("tool_result", read)
+
+    def transform_structure(self, title, options):
+        if not messagebox.askyesno(title, f"对 {self.path.name} 执行{title}？保存前会自动备份。", parent=self):
+            return
+        path = self.path.relative_to(self.folder).as_posix()
+        self.status.set(f"正在备份并{title} · {self.path.name}")
+
+        def transform():
+            backup = backup_project_file(self.project, path)
+            return run_structure_tool(self.project, "transform_structure",
+                                      {"path": path, "revision": backup["revision"], **options})
+
+        self.submit("transform", transform)
+
+    def show_tool_result(self, title, source):
+        dialog = CenteredDialog(self.winfo_toplevel(), title)
+        dialog.geometry("690x525")
+        panel = themed.Frame(dialog, padding=8)
+        panel.pack(fill="both", expand=True)
+        editor = SyntaxText(panel, language="json", wrap="char", bg=FIELD, fg=INK, font=("Consolas", 10))
+        scrollbar = themed.Scrollbar(panel, command=editor.yview)
+        editor.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side="right", fill="y")
+        editor.pack(side="left", fill="both", expand=True)
+        editor.insert("1.0", source[:48000] + ("\n… 结果过长，仅显示前 48000 字符" if len(source) > 48000 else ""))
+        editor.configure(state="disabled")
+        button(dialog, "关闭", dialog.dismiss).pack(anchor="e", padx=8, pady=(0, 8))
+        dialog.show()
 
     def reload_saved_structure(self):
         self.inspect(None)
         self.source_button.state(("disabled",))
+        self.tools_button.state(("disabled",))
         self.status.set(f"已保存结构，正在刷新预览 · {self.path.name}")
         if not self.loading:
             self.pending = self.path
@@ -375,12 +468,12 @@ class StructureEditor(tk.Frame):
         material = scene.palette_materials[scene.structure.palette.index(block)]
         for slot, (face, texture) in enumerate(zip(FACES, material)):
             if texture is None:
-                tk.Label(self.tiles, text=f"{face} · 缺少贴图", bg=CARD, fg=MUTED, font=(FONT, 9)).grid(
+                widgets.Label(self.tiles, text=f"{face} · 缺少贴图", bg=CARD, fg=MUTED, font=(FONT, 9)).grid(
                     row=slot//3, column=slot%3, padx=2, pady=2)
                 continue
             icon = scene.materials.images[texture].resize((32, 32), Image.Resampling.NEAREST)
-            image = ImageTk.PhotoImage(icon, master=self)
-            tile = tk.Label(self.tiles, text=face, image=image, compound="top", bg=CARD, fg=INK)
+            image = pil_pixmap(icon, master=self)
+            tile = widgets.Label(self.tiles, text=face, image=image, compound="top", bg=CARD, fg=INK)
             tile.image = image
             tile.bind("<Enter>", lambda _, texture=texture, face=face: self.status.set(
                 f"{face}面 · {scene.materials.labels[texture]}"))
@@ -392,7 +485,7 @@ class StructureEditor(tk.Frame):
         path, position = self.scene_path, self.nbt_selection
         self.nbt_button.state(("disabled",))
         self.status.set(f"正在读取方块实体 NBT · {position}")
-        self.submit("block_entity", lambda: BlockEntitySource.open(path, position))
+        self.submit("block_entity", lambda: BlockEntitySource.open(path, position, wrap_arrays=True))
 
     def reload_saved_block(self, document):
         if document.path != self.scene_path or self.path != self.scene_path:
@@ -409,21 +502,50 @@ class StructureEditor(tk.Frame):
         self.status.set(f"已保存方块实体 NBT · {document.position}")
 
     def export(self, sheet):
+        viewport = self.viewport
+        if self.exporting or viewport.scene is None or viewport.broken or self.path != self.scene_path:
+            return
         filename = filedialog.asksaveasfilename(parent=self, title="保存结构预览",
                                                initialfile=self.path.stem + ("-三视图.png" if sheet else "-预览.png"),
                                                defaultextension=".png", filetypes=[("PNG 图片", "*.png")])
         if not filename:
             return
-        try:
-            if sheet:
-                target = view_sheet([self.viewport.snapshot(angles) for _, angles in VIEWS])
+        scene, path, results = viewport.scene, self.scene_path, self.export_results
+        width, height = viewport.framebuffer_size()
+        angles, zoom, pan = (viewport.yaw, viewport.pitch), viewport.zoom, viewport.pan
+        section, section_batches = viewport.section, viewport.section_batches
+        self.exporting = True
+        self.update_export_buttons()
+        self.status.set("正在导出三视图…" if sheet else "正在导出当前视角…")
+
+        def work():
+            try:
+                image = render_captures(scene, width, height, angles, sheet=sheet, zoom=zoom, pan=pan,
+                                        section=section, section_batches=section_batches)
+                save_png(filename, image_bytes(image), overwrite=True)
+            except (OSError, ValueError, MemoryError) as error:
+                results.put((path, f"导出失败 · {error}"))
             else:
-                target = self.viewport.snapshot()
-            target.save(filename, format="PNG")
-        except (OSError, ValueError) as error:
-            self.status.set(f"导出失败 · {error}")
+                results.put((path, f"已导出 · {filename}"))
+
+        Thread(target=work, daemon=True).start()
+
+    def update_export_buttons(self):
+        available = (not self.exporting and self.scene_path is not None and self.path == self.scene_path
+                     and not self.viewport.broken)
+        state = "!disabled" if available else "disabled"
+        self.export_image.state((state,))
+        self.export_sheet.state((state,))
+
+    def poll_export(self):
+        try:
+            path, status = self.export_results.get_nowait()
+        except Empty:
             return
-        self.status.set(f"已导出 · {filename}")
+        self.exporting = False
+        self.update_export_buttons()
+        if path == self.path:
+            self.status.set(status)
 
     def can_discard(self):
         return True
