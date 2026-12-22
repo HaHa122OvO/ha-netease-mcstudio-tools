@@ -9,12 +9,25 @@
 | 功能 | 已有本机 MCP 中的工具 | 菜单命令行 |
 | --- | --- | --- |
 | 渲染透明 PNG | `render_model_png` | `model render` |
+| 按实体列表批量渲染 | `render_entity_models` | `model render-entities` |
 | 转换网易方块 | `convert_netease_block` | `model convert-block` |
 
 ```powershell
 python .\menu_cli.py model render .\chair.bbmodel .\chair.png --size 512
 python .\menu_cli.py model render .\mob.geo.json .\mob.png -t .\skin.png
+python .\menu_cli.py model render-entities PROJECT_ID .\renders --entities ha:peashooter ha:sunflower --size 512
 python .\menu_cli.py model convert-block .\chair.bbmodel .\resource_pack --identifier demo:chair
 ```
 
 使用打包版时，可以把 `python .\menu_cli.py` 换成菜单 EXE 的路径。MCP 沿用开发工具里已有的本机连接配置，`source`、`output`、`output_dir` 及 `textures` 中的文件都用本机绝对路径。命令行可重复使用 `-t`，MCP 用 `textures` 数组指定多张外部贴图。默认保护同名输出，命令行可用 `--overwrite`，MCP 可传 `overwrite: true`。
+
+批量模式从当前作品的资源包查找实体、几何、渲染控制器和贴图。每个实体生成一张透明 PNG，例如 `ha~sunflower.png`。查找或渲染单个实体失败时，报告中会列出原因，其余实体继续处理。命令行也接受作品目录，任一实体失败时退出码为 1。
+
+```json
+{
+  "id": "PROJECT_ID",
+  "entities": ["ha:peashooter", "ha:sunflower"],
+  "output_dir": "C:\\renders",
+  "size": 512
+}
+```

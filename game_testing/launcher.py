@@ -650,7 +650,8 @@ def start_game(executable, world, name, *, startup=None):
             if attach.is_file():
                 port = json.loads(attach.read_text(encoding="utf-8"))["connect"]["port"]
                 args.extend(("debug_ip=127.0.0.1", f"debug_port={port}"))
-            channel = DebugChannel(world, LOG_ROOT.parent / "debug")
+            channel = DebugChannel(world, LOG_ROOT.parent / "debug", startup=startup, log_path=path)
+            startup.requires_ui = True
         environment = channel.environment() if channel else None
         if environment is not None:
             environment["HA_LOCAL_TEST_WORLD"] = str(world)
@@ -997,7 +998,7 @@ class GameTestDialog:
         session = self.started_session
         if session is None:
             return
-        self.startup.poll(session.path, session.process.poll())
+        self.startup.poll(session.path, session.process.poll(), session.debug)
         self.show_progress()
         if self.startup.finished is not None or monotonic() - self.startup.process_started >= 12:
             self.open_session_logs()

@@ -3,6 +3,7 @@ import argparse
 import json
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 
 from game_testing.log import game_session_info
 from game_testing.cli import add_game_commands, add_launch_source, run_game_command
@@ -10,6 +11,7 @@ from game_testing.launcher import PYCHARM_PORT, find_project, launch_project_tes
 from work_library.library import export_project, locate_download, resolve_download, scan_projects
 from desktop_tools.python_test import execute_local_python
 from desktop_tools.model_tools import add_cli as add_model_cli, run_cli as run_model_cli
+from desktop_tools.pylint_check import DEFAULT_TIMEOUT as PYLINT_TIMEOUT, check_python
 from work_library.python_packages import complete_python_packages
 from work_library.project_commands import run_project_command
 from desktop_tools.structure_tools import CLI_TOOLS as STRUCTURE_CLI, VIEWS, add_cli as add_structure_cli, cli_invoke
@@ -24,6 +26,10 @@ def main(argv=None):
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("accounts", help="列出发现的本地作品账号")
     commands.add_parser("uuid", help="生成一个 UUID v4")
+    lint = commands.add_parser("pylint", help="静态检查 .py 文件、文件夹或 ZIP 格式压缩包")
+    lint.add_argument("path", type=Path)
+    lint.add_argument("--timeout", type=int, default=PYLINT_TIMEOUT, help="检查超时时间（秒）")
+    lint.add_argument("--strict", action="store_true", help="保留 Pylint 的完整错误诊断")
     listing = commands.add_parser("list", help="列出本地作品")
     listing.add_argument("--query", default="")
     create = commands.add_parser("create", help="创建空白地图或附加包")
@@ -168,9 +174,19 @@ def main(argv=None):
     add_model_cli(commands)
     args = parser.parse_args(argv)
     try:
+        if args.command == "pylint":
+            report = check_python(args.path, args.timeout, strict=args.strict)
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+            return int(bool(report[0]["code_check"]))
         if args.command == "model":
-            print(json.dumps(run_model_cli(args), ensure_ascii=False, indent=2))
-            return
+            if args.model_action != "render-entities":
+                print(json.dumps(run_model_cli(args), ensure_ascii=False, indent=2))
+                return
+            folder = Path(args.project)
+            if folder.is_dir():
+                result = run_model_cli(args, SimpleNamespace(folder=folder.absolute()))
+                print(json.dumps(result, ensure_ascii=False, indent=2))
+                return int(not result["success"])
         if args.command == "uuid":
             print(run_project_command(None, (), "generate_uuid", {})["uuid"])
             return
@@ -191,7 +207,6 @@ def main(argv=None):
                 return 1
             return
         if args.command == "files" and args.file_action in STRUCTURE_CLI and Path(args.project).is_absolute():
-            from types import SimpleNamespace
             print(json.dumps(cli_invoke(SimpleNamespace(folder=Path(args.project)), args), ensure_ascii=False, indent=2))
             return
         location = resolve_download(args.download) if args.download else locate_download()
@@ -225,6 +240,10 @@ def main(argv=None):
             print(json.dumps(game_session_info(launched), ensure_ascii=False))
             return
         project = find_project(projects, args.project)
+        if args.command == "model":
+            result = run_model_cli(args, project)
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return int(not result["success"])
         project_commands = {"copy": "copy_project", "delete": "delete_project", "rename": "rename_project",
                             "randomize-uuids": "randomize_project_uuids"}
         if args.command in project_commands:

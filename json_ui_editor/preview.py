@@ -9,7 +9,7 @@ from bedrock_ui.qt_api import pil_pixmap
 from bedrock_ui.skin import TEXTURE_FOLDER, nine_slice, slice_edges
 from mod_editor.documents import linked, parse_jsonc, read_source
 
-from .layout import ANCHORS, font_size, intersects, line_height, numeric, preview_font, vector, visual_text, wrap_text
+from .layout import ANCHORS, font_size, intersects, length, line_height, numeric, preview_font, vector, visual_text, wrap_text
 
 NEAREST = Image.Resampling.NEAREST
 SWITCH_TEXTURES = {"toggle_off", "toggle_on", "toggle_off_hover", "toggle_on_hover"}
@@ -154,7 +154,7 @@ class ControlPainter:
     def paint_controls(self, frames, viewport):
         for frame in frames:
             x, y, fw, fh = frame.rect
-            bounds = (*self.point(x, y), *self.point(x + fw, y + fh))
+            bounds = self.control_bounds(frame, (*self.point(x, y), *self.point(x + fw, y + fh)))
             clip = frame.clip
             if clip:
                 clip = (*self.point(*clip[:2]), *self.point(*clip[2:]))
@@ -164,6 +164,9 @@ class ControlPainter:
             if area[0] >= area[2] or area[1] >= area[3] or frame.properties["_alpha"] <= 0:
                 continue
             self.draw_control(frame, bounds, area)
+
+    def control_bounds(self, frame, bounds):
+        return bounds
 
     def texture(self, props, bounds, crop, fallback=None):
         path = self.assets.texture(props.get("texture"), self.owner) if self.assets else None
@@ -311,15 +314,97 @@ class ControlPainter:
 def render_preview(frames, assets, owner, dimensions, scale, background=None):
     width, height = dimensions
     painter = ImagePainter(Image.new("RGBA", (width * scale, height * scale), background),
-                           assets, owner, scale)
+                           assets, owner, scale, frames)
     painter.paint_controls(frames, (0, 0, *painter.target.size))
     return painter.target
 
 
+def model_request(frame):
+    value = frame.properties.get("offline_model")
+    return value if isinstance(value, dict) else None
+
+
+@lru_cache(maxsize=16)
+def model_thumbnail(source, identifier, texture, source_revision, texture_revision, yaw, pitch, size):
+    """按几何、贴图版本和视角缓存纸娃娃 PNG 使用的透明缩略图。"""
+    from desktop_tools.blockbench.model_renderer import render_model
+    from desktop_tools.entity_images import load_preview_asset
+
+    geometry, image = load_preview_asset(source, identifier, texture)
+    return render_model(geometry, [image], yaw=yaw, pitch=pitch, size=size, padding=.015,
+                        aa=1, trim=True, accelerate=True)
+
+
 class ImagePainter(ControlPainter):
-    def __init__(self, target, assets, owner, scale):
+    def __init__(self, target, assets, owner, scale, frames=()):
         self.target, self.assets, self.owner = target, assets, owner
         self.scale, self.origin = scale, (0, 0)
+        self.model_packs = ()
+        self.model_assets = self.entities = None
+        self.model_sources = {}
+        identifiers = {name for frame in frames if (options := model_request(frame))
+                       and isinstance(name := options.get("entity_identifier") or options.get("identifier"), str)}
+        if identifiers or any(model_request(frame) for frame in frames):
+            from desktop_tools.entity_images import index_preview_assets
+
+            packs = tuple(dict.fromkeys((owner, *reversed(assets.packs))))
+            if any(name.startswith("minecraft:") for name in identifiers):
+                packs = tuple(dict.fromkeys((*packs, *reversed(assets.vanilla))))
+            self.model_packs = packs
+            self.model_assets, self.entities = index_preview_assets(assets.root, packs, identifiers)
+
+    def control_bounds(self, frame, bounds):
+        props = frame.properties
+        if not model_request(frame) or props.get("enable_scissor_test") is not False:
+            return bounds
+        x, y, right, bottom = bounds
+        height = frame.parent_size[1] * self.scale
+        if props.get("anchor_from") == props.get("anchor_to") == "top_left" and height > (bottom - y) * 1.5:
+            offset = length(vector(props.get("offset"), (0, 0))[1], frame.parent_size, 1) * self.scale
+            top = y - offset
+            start, end = (.24, .74) if props.get("offline_header") else (.115, .76)
+            return x, top + height * start, right, top + height * end
+        return bounds
+
+    def draw_control(self, frame, bounds, area):
+        options = model_request(frame)
+        if not options or self.model_assets is None:
+            return super().draw_control(frame, bounds, area)
+
+        from desktop_tools.entity_images import resolve_preview_asset
+        from mod_editor.documents import Configuration
+
+        name = options.get("entity_identifier") or options.get("identifier") or ""
+        try:
+            geometry, texture = options.get("geometry"), options.get("texture")
+            key = name, geometry, texture
+            if key not in self.model_sources:
+                matches = self.entities.get(name, ())
+                if matches:
+                    record, description = matches[0]
+                elif isinstance(geometry, str) and isinstance(texture, str):
+                    record = Configuration(self.owner / "manifest.json", self.owner, self.assets.root, "实体", "资源", name)
+                    description = {}
+                else:
+                    raise ValueError("找不到实体的客户端配置")
+                source, model, skin, _ = resolve_preview_asset(
+                    self.model_assets, self.model_packs, record, description, geometry_name=geometry, texture_name=texture)
+                self.model_sources[key] = source, model, skin, source.stat().st_mtime_ns, skin.stat().st_mtime_ns
+            x, y, right, bottom = bounds
+            fits = tuple(max(1, min(4096, round(value))) for value in (right - x, bottom - y))
+            pixels = max(fits)
+            tier = 256 if pixels <= 220 else 512 if pixels <= 460 else 1024
+            yaw = numeric(options.get("init_rot_y"), 180) - 180
+            pitch = numeric(options.get("init_rot_x")) + 10
+            image = model_thumbnail(*self.model_sources[key], yaw, pitch, tier)
+            image = ImageOps.contain(image, fits, Image.Resampling.LANCZOS)
+            if frame.properties["_alpha"] < 1:
+                image = tinted(image.copy(), None, frame.properties["_alpha"])
+            self.draw_clipped_image(image, (x + right - image.width) / 2, (y + bottom - image.height) / 2, area)
+        except (OSError, ValueError, TypeError, KeyError, IndexError, ArithmeticError, Image.DecompressionBombError) as error:
+            warning = f"纸娃娃实体 {name}：{error}"
+            if warning not in self.assets.warnings:
+                self.assets.warnings.append(warning)
 
     def image(self, x, y, source):
         self.target.alpha_composite(source, (round(x), round(y)))

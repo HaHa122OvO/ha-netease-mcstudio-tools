@@ -308,6 +308,11 @@ def effective(node, incoming, bindings, document, seconds):
         props["_item_id_aux"] = resolve("#item_id_aux", bound)
         props["_item_name"] = resolve("#item_name", bound)
         props["_item_aux"] = resolve("#item_aux", bound)
+    if props.get("renderer") == "netease_paper_doll_renderer" and not props.get("offline_model"):
+        entity = props.get("entity_identifier") or bound.get("#entity_identifier")
+        if isinstance(entity, str) and ":" in entity:
+            props["offline_model"] = {"entity_identifier": entity, "init_rot_x": props.get("init_rot_x", 0),
+                                      "init_rot_y": props.get("init_rot_y", 180)}
     for key in ("alpha", "offset", "size", "color", "uv"):
         if animation := animation_at(props.get(key), document, node.namespace, seconds):
             props[key] = visual_value(animation[1], bound)

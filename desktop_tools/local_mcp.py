@@ -19,7 +19,8 @@ from desktop_tools.project_file_backup import backup_project_file, list_project_
 from desktop_tools.project_files import list_project_file_categories, list_project_files, project_text, write_project_text
 from desktop_tools.structure_tools import MCP_TOOLS as STRUCTURE_TOOL_NAMES, TOOLS as STRUCTURE_TOOLS, invoke as call_structure_tool
 from desktop_tools.json_ui_images import NAME as JSON_UI_RENDER, TOOL as JSON_UI_TOOL, render_json_ui
-from desktop_tools.model_tools import CATALOG as MODEL_TOOLS, TOOLS as MODEL_SCHEMAS, invoke as call_model_tool
+from desktop_tools.model_tools import CATALOG as MODEL_TOOLS, ENTITY_BATCH, TOOLS as MODEL_SCHEMAS, invoke as call_model_tool
+from desktop_tools.pylint_check import DEFAULT_TIMEOUT as PYLINT_TIMEOUT, MCP_NAME as PYLINT_CHECK, MCP_TOOL as PYLINT_TOOL, check_python
 
 PORT = 8765
 VERSION = "2025-06-18"
@@ -89,7 +90,7 @@ TOOLS = (
                      "world_options": WORLD_OPTIONS_SCHEMA}, "oneOf": [{"required": ["id"]}, {"required": ["source"]}]}},
     {"name": "list_game_tests", "description": "查询本工具界面与 MCP 启动的测试会话及日志路径",
      "inputSchema": {"type": "object", "properties": {}}, "annotations": {"readOnlyHint": True}},
-    {"name": "get_current_game_test", "description": "返回菜单最近启动且仍在运行的游戏测试，可获取会话 ID、PID、游戏程序和日志路径。没有运行中的会话时返回 null",
+    {"name": "get_current_game_test", "description": "返回当前游戏测试的会话 ID、加载进度、UI 初始化状态和日志路径。没有运行中的会话时返回 null",
      "inputSchema": {"type": "object", "properties": {}}, "annotations": {"readOnlyHint": True}},
     {"name": "read_game_test_log", "description": "读取测试会话最近的游戏日志或调试执行结果",
      "inputSchema": {"type": "object", "properties": {"session_id": {"type": "string"},
@@ -106,7 +107,7 @@ TOOLS = (
                      "side": {"enum": ["client", "server"]}, "code": {"type": "string", "maxLength": 32768},
                      "capture_output": CAPTURE_OUTPUT},
                      "required": ["session_id", "side", "code"]}},
-) + (JSON_UI_TOOL,) + MODEL_SCHEMAS + STRUCTURE_TOOLS + PROJECT_FILE_TOOLS + PROJECT_TOOLS + EXTRA_GAME_TOOLS + PERFORMANCE_TOOLS + PORTAL_TOOLS
+) + (JSON_UI_TOOL, PYLINT_TOOL) + MODEL_SCHEMAS + STRUCTURE_TOOLS + PROJECT_FILE_TOOLS + PROJECT_TOOLS + EXTRA_GAME_TOOLS + PERFORMANCE_TOOLS + PORTAL_TOOLS
 
 
 def project_info(project):
@@ -261,8 +262,13 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError("工具名称应为字符串")
         if not isinstance(args, dict):
             raise ValueError("工具参数应为对象")
-        if name in MODEL_TOOLS:
+        if name in MODEL_TOOLS and name != ENTITY_BATCH:
             return call_model_tool(name, args, absolute=True)
+        if name == PYLINT_CHECK:
+            path = args.get("path")
+            if not isinstance(path, str) or not Path(path).is_absolute():
+                raise ValueError("MCP 检查目标必须是本机绝对路径")
+            return check_python(path, args.get("timeout", PYLINT_TIMEOUT), strict=args.get("strict", False))
         if name in PORTAL_SCHEMAS:
             return call_portal_tool(name, args)
         if name == "execute_local_python":
@@ -311,10 +317,12 @@ class Handler(BaseHTTPRequestHandler):
             query = query.casefold()
             return [project_info(p) for p in projects
                     if query in p.name.casefold() or query in p.folder.name.casefold()]
-        if name in ("get_project", "preview_export", JSON_UI_RENDER) or name in PROJECT_FILE_NAMES or name in STRUCTURE_TOOL_NAMES:
+        if name in ("get_project", "preview_export", JSON_UI_RENDER, ENTITY_BATCH) or name in PROJECT_FILE_NAMES or name in STRUCTURE_TOOL_NAMES:
             matches = [p for p in projects if p.folder.name == args.get("id")]
             if len(matches) != 1:
                 raise ValueError("未找到唯一匹配的项目 ID")
+            if name == ENTITY_BATCH:
+                return call_model_tool(name, args, absolute=True, project=matches[0])
             if name == JSON_UI_RENDER:
                 try:
                     return render_json_ui(matches[0], args)

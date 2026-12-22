@@ -36,6 +36,7 @@ WORLD_PHASES = (
     (b"[Client]Level-LevelInitialized", "客户端世界已初始化，等待地形"),
 )
 MAX_STARTUP_READ = 256 * 1024
+WORLD_LOAD_STEPS = len(WORLD_PHASES) + 2
 
 
 class GameStartup:
@@ -53,6 +54,11 @@ class GameStartup:
         self.offset = 0
         self.pending = b""
         self.world_loading = False
+        self.world_step = 0
+        self.terrain_ready = False
+        self.ui_initialized = False
+        self.requires_ui = False
+        self.join_started = None
         self.client_timings = {}
         self.prep_timings = {}
         self.next_poll = 0.0
@@ -78,13 +84,48 @@ class GameStartup:
             self.stage, self.detail = stage, detail
 
     def confirm_world(self, detail):
+        self.terrain_ready = True
+        self.world_step = WORLD_LOAD_STEPS - 1
+        if self.requires_ui and not self.ui_initialized:
+            self.set_stage("地形加载完成，等待 UI 初始化", "UiInitFinished")
+            return
         self.ready = True
+        self.world_step = WORLD_LOAD_STEPS
         self.finished = monotonic()
-        self.set_stage("世界加载完成", detail)
+        if self.requires_ui:
+            self.set_stage("加入游戏完成，UI 已初始化", "UiInitFinished")
+        else:
+            self.set_stage("世界加载完成", detail)
+
+    def begin_join(self, offset, *, requires_ui):
+        self.join_started = monotonic()
+        self.finished = None
+        self.ready = self.terrain_ready = self.ui_initialized = False
+        self.requires_ui = requires_ui
+        self.offset = offset
+        self.pending = b""
+        self.next_poll = 0.0
+        self.world_loading = True
+        self.world_step = 0
+        self.set_stage("正在加入游戏", "等待本地世界会话")
+
+    def fail_join(self, message):
+        if self.join_started is not None and not self.ready:
+            self.finished = monotonic()
+            self.set_stage("加入游戏失败", message)
+
+    def progress_info(self):
+        return {"stage": self.stage, "detail": self.detail, "ready": self.ready,
+                "world_step": self.world_step, "world_steps": WORLD_LOAD_STEPS,
+                "terrain_ready": self.terrain_ready, "ui_initialized": self.ui_initialized,
+                "waiting_for_ui": self.requires_ui and self.terrain_ready and not self.ui_initialized,
+                "launcher_timings": self.prep_timings.copy(), "client_timings": self.client_timings.copy()}
 
     def observe(self, line):
         if line.rstrip(b"\r").endswith(b"[HaTest] WorldLoaded"):
             self.confirm_world("客户端地形加载事件已确认")
+            return
+        if self.terrain_ready:
             return
         if match := CLIENT_STEP.search(line):
             step = match[1].decode("ascii", "replace")
@@ -102,23 +143,32 @@ class GameStartup:
                 self.confirm_world("游戏日志已确认")
             elif current == b"BuildingTerrain":
                 self.world_loading = True
+                self.world_step = max(self.world_step, len(WORLD_PHASES))
                 self.set_stage("加载世界地形", "BuildingTerrain")
             else:
                 self.set_stage("游戏加载阶段", current.decode("ascii", "replace"))
             return
-        for marker, title in WORLD_PHASES:
+        for step, (marker, title) in enumerate(WORLD_PHASES, 1):
             if marker in line:
                 self.world_loading = True
-                self.set_stage(title)
+                if step >= self.world_step:
+                    self.world_step = step
+                    self.set_stage(title)
                 return
 
-    def poll(self, path, exit_code):
+    def poll(self, path, exit_code, debug=None):
         if self.finished is not None or self.process_started is None:
             return
         now = monotonic()
         if exit_code is None and now < self.next_poll:
             return
         self.next_poll = now + 0.20
+        if self.requires_ui and exit_code is None and debug is not None:
+            self.ui_initialized = debug.ui_initialized()
+            if self.terrain_ready or debug.terrain_loaded():
+                self.confirm_world("客户端地形加载事件已确认")
+                if self.ready:
+                    return
         data = b""
         try:
             with path.open("rb") as stream:
@@ -147,7 +197,7 @@ class GameStartup:
             self.set_stage("游戏在加载完成前已退出", f"退出代码 {exit_code}")
 
     def summary(self):
-        elapsed = (self.finished if self.finished is not None else monotonic()) - self.started
+        elapsed = (self.finished if self.finished is not None else monotonic()) - (self.join_started or self.started)
         current = f"{self.stage} · {elapsed:.1f} 秒"
         if self.detail:
             current += f" · {self.detail}"

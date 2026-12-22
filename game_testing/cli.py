@@ -7,6 +7,9 @@ from pathlib import Path
 from time import monotonic, sleep
 
 from desktop_tools.local_mcp import PORT
+from game_testing.ui_inspector import (
+    EDITABLE_FIELDS, MAX_CHILDREN, POP_UI_TOOL, REMOVE_UI_TOOL, SET_UI_TOOL, TOOL_NAME as INSPECT_UI,
+)
 from performance.commands import CAPTURES, PERFORMANCE_ACTIONS, PERFORMANCE_RESULT, PERFORMANCE_STOP, PERFORMANCE_TARGETS
 from work_library.library import STATE
 
@@ -34,7 +37,13 @@ def add_game_commands(commands):
         ("log", "read_game_test_log", "读取游戏或调试日志", False),
         ("hot-reload", "hot_reload_game_python", "同步 Python 改动并热更双端脚本", False),
         ("reload", "reload_game_world", "同步行为包和资源包后重载测试世界", False),
-        ("reload-json-ui", "reload_json_ui", "同步并重载 JSON UI", False),
+        ("reload-json-ui", "reload_json_ui", "在 UI 初始化完成后同步并重载 JSON UI", False),
+        ("inspect-json-ui", INSPECT_UI, "查询运行中的 JSON UI 界面或控件", False),
+        ("set-json-ui", SET_UI_TOOL, "修改运行中的 JSON UI 控件属性", False),
+        ("pop-top-ui", POP_UI_TOOL, "通过 PopTopUI 弹出当前栈顶 UI", False),
+        ("remove-ui-control", REMOVE_UI_TOOL, "删除运行中的 JSON UI 控件及其子控件", False),
+        ("join", "start_local_game", "加入本地存档，用 game current 查看加载进度", False),
+        ("leave-world", "quit_local_game", "退出当前存档并保留游戏进程", False),
         ("reload-materials", "reload_materials", "同步资源包并重载客户端材质", False),
         ("reload-shaders", "reload_shaders", "同步资源包并重载客户端 Shader", False),
         ("exec", "execute_game_python", "执行 Python 2.7 代码", True),
@@ -70,6 +79,19 @@ def add_game_commands(commands):
             parser.add_argument("code")
         elif command == "exec-file":
             parser.add_argument("path", type=Path)
+        elif command == "inspect-json-ui":
+            parser.add_argument("--screen", help="游戏运行时的界面全名")
+            parser.add_argument("--path", help="控件运行时路径")
+            parser.add_argument("--offset", type=int, default=0)
+            parser.add_argument("--limit", type=int, default=MAX_CHILDREN)
+        elif command in ("set-json-ui", "remove-ui-control"):
+            parser.add_argument("--screen", required=True, help="游戏运行时的界面全名")
+            parser.add_argument("--path", required=True, help="控件运行时路径")
+            if command == "set-json-ui":
+                parser.add_argument("property", choices=EDITABLE_FIELDS, help="属性名")
+                parser.add_argument("value", type=json.loads, help="JSON 值，例如 false 或 [20,40]")
+        elif command == "join":
+            parser.add_argument("--level-id", help="存档文件夹 ID，默认原测试存档")
         elif command == "result":
             parser.add_argument("request_id")
         if command in ("exec", "exec-file"):

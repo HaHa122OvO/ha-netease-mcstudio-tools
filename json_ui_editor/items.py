@@ -92,7 +92,7 @@ class ItemArt:
 
 def item_properties(props):
     packed = props.get("_item_id_aux")
-    name = props.get("_item_name")
+    name = props.get("offline_item") or props.get("_item_name")
     if isinstance(name, str) and name and not name.startswith(("#", "$")):
         aux = props.get("_item_aux")
         return name if ":" in name else "minecraft:" + name, aux if type(aux) is int else 0

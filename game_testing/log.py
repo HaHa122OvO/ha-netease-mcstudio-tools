@@ -226,16 +226,14 @@ def game_session_info(session):
     session_id = session.world.name
     attach = session.world / PYCHARM_ATTACH
     startup = session.startup
-    startup_info = None if startup is None else {
-        "stage": startup.stage, "detail": startup.detail, "ready": startup.ready,
-        "launcher_timings": startup.prep_timings.copy(), "client_timings": startup.client_timings.copy(),
-    }
+    startup_info = None if startup is None else startup.progress_info()
     return {"id": session_id, "session_id": session_id, "project": session.name, "pid": session.process.pid,
             "startup": startup_info,
             "executable": str(session.process.args[0]), "running": code is None, "exit_code": code,
             "world": str(session.world), "log": str(session.path), "debug_enabled": session.debug is not None,
             "world_control": code is None and session.debug is not None and session.debug.ready(WORLD_SIDE),
             "world_connected": code is None and session.debug is not None and session.debug.ready("client"),
+            "ui_initialized": code is None and session.debug is not None and session.debug.ui_initialized(),
             "pycharm_attach": str(attach) if attach.is_file() else None}
 
 
@@ -668,12 +666,20 @@ class LogTab:
             button = themed.Button(row, text=label, state="disabled", style="GameLog.TButton",
                                 command=lambda s=side, a=action: self.send(s, a))
             button.pack(side="left", padx=(0, 5))
-            self.debug_actions.append((side, button))
+            self.debug_actions.append((side, action, button))
+        self.inspector = themed.Button(reload_row, text="游戏内 UI 调试…", state="disabled",
+                                  style="GameLog.TButton", command=self.inspect_ui)
+        self.inspector.pack(side="left", padx=(0, 5))
         self.auto_button = themed.Checkbutton(execute_row, text="自动热更", variable=self.automatic_reload,
                                            command=self.toggle_auto_reload)
         self.auto_button.pack(side="left", padx=(4, 0))
         if self.session.debug is None:
             self.auto_button.state(["disabled"])
+
+    def inspect_ui(self):
+        from json_ui_editor.runtime_dialog import open_runtime_ui
+
+        open_runtime_ui(self.panel.winfo_toplevel(), self.session)
 
     def toggle_auto_reload(self):
         if self.watch_stop is not None:
@@ -785,13 +791,21 @@ class LogTab:
         else:
             self.sending = False
             self.debug_status.set(update or "等待游戏响应…")
-        for side, button in self.debug_actions:
+        ui_ready = "client" in connected and debug.ui_initialized()
+        for side, action, button in self.debug_actions:
             available = (side in connected and not self.sending and side not in debug.pending
                          and WORLD_SIDE not in debug.pending
+                         and (action != UI_RELOAD or ui_ready)
                          and self.session.exit_state != "closing")
             state = "!disabled" if available else "disabled"
             if not button.instate((state,)):
                 button.state((state,))
+        inspect_ready = (ui_ready and not self.sending
+                         and "client" not in debug.pending and WORLD_SIDE not in debug.pending
+                         and self.session.exit_state != "closing")
+        state = "!disabled" if inspect_ready else "disabled"
+        if not self.inspector.instate((state,)):
+            self.inspector.state((state,))
         can_change_world = (world_controls and not self.sending and self.session.exit_state != "closing"
                             and not any(side in debug.pending for side in (WORLD_SIDE, "client", "server")))
         joined = debug.world_joined() if can_change_world else False
@@ -1021,7 +1035,7 @@ class LogTab:
                 self.poll_status(exit_code)
             else:
                 if self.session.startup is not None:
-                    self.session.startup.poll(self.session.path, exit_code)
+                    self.session.startup.poll(self.session.path, exit_code, self.session.debug)
                 self.poll_debug(exit_code)
         return self.poll_output(now, exit_code) if visible else False
 
@@ -1039,7 +1053,7 @@ class LogTab:
         else:
             state = "运行中"
         if self.session.startup is not None:
-            self.session.startup.poll(self.session.path, exit_code)
+            self.session.startup.poll(self.session.path, exit_code, self.session.debug)
             if exit_code is None and not closing and not self.session.exit_state and not self.session.startup.ready:
                 state = self.session.startup.stage
         self.update_monitor(state, exit_code)

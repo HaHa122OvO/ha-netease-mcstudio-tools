@@ -24,20 +24,34 @@ HOT_RELOAD_SIDES = ("server", "client")
 WORLD_SIDE = "world"
 WORLD_ACTIONS = {"start_local_game": "加入游戏", "quit_local_game": "退出存档"}
 WORLD_REQUEST_WAIT = 90
+WORLD_JOIN_WAIT = 600
 FOREIGN_WORLD = "world.foreign"
 RENDER_RELOADS = {"reload_materials": "重载材质", "reload_shaders": "重载 Shader"}
 UI_RELOAD = "reload_json_ui"
 UI_RELOAD_LABEL = "重载 JSON UI"
 UI_RELOAD_SIGNAL = "client.ui-reloaded"
+UI_INIT_SIGNAL = "client.ui-initialized"
+UI_STACK_SIGNAL = "client.ui-stack"
+WORLD_LOADED_SIGNAL = "client.world-loaded"
+UI_WAIT_MESSAGE = "等待游戏 UI 初始化完成（UiInitFinished）。如果仍在使用旧版测试会话，请重新启动游戏测试。"
 UI_RELOAD_WAIT = 6
 UI_RESTORE_WAIT = 9
 UI_RELOAD_PHASES = ("prepared", "restored")
 ACTION_LABELS = {"reload": "热更 Python", "restart": "重载存档", UI_RELOAD: UI_RELOAD_LABEL, **RENDER_RELOADS}
 ADDED_ACTIONS = ("execute_file", "listen_event", "unlisten_event", "list_event_listeners", "get_event_log")
 DEBUG_FILES = {f"{side}.{suffix}" for side in ("client", "server", WORLD_SIDE)
-               for suffix in ("ready", "json", "tmp", "result", "result.tmp")} | {UI_RELOAD_SIGNAL, FOREIGN_WORLD} | {
+               for suffix in ("ready", "json", "tmp", "result", "result.tmp")} | {
+                   UI_RELOAD_SIGNAL, UI_INIT_SIGNAL, UI_STACK_SIGNAL, WORLD_LOADED_SIGNAL, FOREIGN_WORLD} | {
                    f"client.ui-{phase}{suffix}" for phase in UI_RELOAD_PHASES for suffix in ("", ".tmp")
                }
+
+
+def require_ui_initialized(session):
+    """确认当前测试客户端已收到 UiInitFinished。"""
+    if session.debug is None or session.process.poll() is not None or session.exit_state == "closing":
+        raise ValueError("请先进入启用了本地调试的测试存档")
+    if not session.debug.ui_initialized():
+        raise ValueError(UI_WAIT_MESSAGE)
 
 
 def script_module(world, destination, data):
@@ -114,9 +128,11 @@ def watch_python_changes(channel, stop, running, notify, interval=0.8):
 
 
 class DebugChannel:
-    def __init__(self, world, parent):
+    def __init__(self, world, parent, *, startup=None, log_path=None):
         self.world = world
         self.world_data = world.resolve()
+        self.startup = startup
+        self.log_path = log_path
         self.token = secrets.token_urlsafe(32)
         sources = json.loads((world / META_NAME).read_text(encoding="utf-8"))
         self.sources = sources if isinstance(sources, list) else sources["python"]
@@ -127,6 +143,7 @@ class DebugChannel:
         self.closed = False
         self.reclaimed = False
         self.pending = {}
+        self.quiet_requests = set()
         self.world_deadline = 0.0
         self.reload_results = {}
         self.python_updates = {side: {} for side in HOT_RELOAD_SIDES}
@@ -146,6 +163,18 @@ class DebugChannel:
     def ready(self, side):
         return (not self.closed and (side == WORLD_SIDE or not self.foreign_world_requested())
                 and (self.root / f"{side}.ready").is_file())
+
+    def ui_initialized(self):
+        return self.ready("client") and (self.root / UI_INIT_SIGNAL).is_file()
+
+    def terrain_loaded(self):
+        return self.ready("client") and (self.root / WORLD_LOADED_SIGNAL).is_file()
+
+    def ui_stack_revision(self):
+        try:
+            return (self.root / UI_STACK_SIGNAL).read_bytes() or None
+        except OSError:
+            return None
 
     def _save_folder(self, level_id):
         if (not isinstance(level_id, str) or not level_id or level_id in (".", "..")
@@ -186,6 +215,7 @@ class DebugChannel:
                 if action in ACTION_LABELS:
                     self.action_reports.put(("ERROR", f"{ACTION_LABELS[action]}中断：测试会话已退出或关闭"))
             self.pending.clear()
+            self.quiet_requests.clear()
             self.reload_results.clear()
             self.pending_lock.notify_all()
             try:
@@ -230,6 +260,8 @@ class DebugChannel:
                     raise ValueError("当前没有可退出的存档" if action == "quit_local_game" else "请先退出当前存档")
             elif WORLD_SIDE in self.pending:
                 raise ValueError("正在切换存档，请稍后执行调试操作")
+            if action == UI_RELOAD and not self.ui_initialized():
+                raise ValueError(UI_WAIT_MESSAGE)
             label = {"client": "客户端", "server": "服务端", WORLD_SIDE: "存档控制"}[side]
             if not self.ready(side):
                 raise ValueError(f"测试存档的{label}尚未连接")
@@ -237,7 +269,7 @@ class DebugChannel:
                 version = (self.root / f"{side}.ready").read_text(encoding="ascii").strip()
                 minimum = 7 if capture_output else (5 if action == "reload" else 4 if action == FPS_ACTION
                                                     else 3 if action in RENDER_RELOADS else 2)
-                if not version.isascii() or not version.isdecimal() or not minimum <= int(version) <= 7:
+                if not version.isascii() or not version.isdecimal() or not minimum <= int(version) <= 8:
                     raise ValueError("当前测试使用旧版调试包，请重新启动游戏测试")
             if side in self.pending or path.exists():
                 raise ValueError(f"{label}的上一个请求仍在等待处理")
@@ -254,7 +286,7 @@ class DebugChannel:
             return "模组包无改动"
         return f"已复制 {copied} 个文件，移除 {removed} 个文件，更新 {lists} 份启用列表"
 
-    def send(self, side, action, code="", **options):
+    def send(self, side, action, code="", *, quiet=False, **options):
         if side == WORLD_SIDE and action == "start_local_game" and "level_id" in options:
             folder = self._save_folder(options["level_id"])
             if folder == self.world:
@@ -282,16 +314,29 @@ class DebugChannel:
                     request = {"token": self.token, "request_id": request_id, "action": action,
                                "code": code, "options": options}
                     if side == WORLD_SIDE:
-                        request["expires"] = time() + WORLD_REQUEST_WAIT
-                        self.world_deadline = monotonic() + WORLD_REQUEST_WAIT
+                        timeout = WORLD_JOIN_WAIT if action == "start_local_game" else WORLD_REQUEST_WAIT
+                        request["expires"] = time() + timeout
+                        self.world_deadline = monotonic() + timeout
+                    join_offset = None
+                    if action == "start_local_game" and self.startup is not None:
+                        try:
+                            join_offset = self.log_path.stat().st_size
+                        except OSError:
+                            join_offset = 0
                     temporary.write_text(json.dumps(request), encoding="utf-8")
+                    if quiet:
+                        self.quiet_requests.add(request_id)
                     temporary.replace(path)
+                    if join_offset is not None:
+                        self.startup.begin_join(join_offset, requires_ui="level_id" not in options)
                 finally:
                     temporary.unlink(missing_ok=True)
         except Exception as error:
             if request_id is not None:
                 with self.pending_lock:
-                    self.pending.pop(side, None)
+                    if self.pending.get(side) == (request_id, action):
+                        self.pending.pop(side)
+                    self.quiet_requests.discard(request_id)
                     self.pending_lock.notify_all()
             if label:
                 self.action_reports.put(("ERROR", f"{label} · {phase}失败：{error}"))
@@ -383,12 +428,12 @@ class DebugChannel:
         if self.pack_sync is None:
             raise ValueError("请重新启动一次测试，启用重载前的模组同步")
         request_id = self._reserve("client", UI_RELOAD, "", self.root / "client.json")
-        active = lambda: not self.closed and running()
+        active = lambda: not self.closed and running() and self.ui_initialized()
         try:
             version = (self.root / "client.ready").read_text(encoding="ascii").strip()
             copied, removed, _ = self.pack_sync.sync(cancelled=lambda: not active(), ui_only=True)
             restoration = None
-            if version in ("6", "7"):
+            if version in ("6", "7", "8"):
                 restoration = self._reload_with_restore(request_id, trigger, active)
                 confirmed = restoration.get("confirmed", False)
             else:
@@ -489,6 +534,14 @@ class DebugChannel:
             if current is not None and current[1] != UI_RELOAD and (result.get("request_id") or current[0]) == current[0]:
                 request_id, action = self.pending.pop(side)
                 result["action"] = action
+                if action == "start_local_game" and self.startup is not None:
+                    if not result["success"]:
+                        self.startup.fail_join(result.get("message", ""))
+                    elif not self.startup.requires_ui and self.startup.finished is None:
+                        self.startup.set_stage("正在加入其他存档", "等待游戏加载地形")
+                if request_id in self.quiet_requests:
+                    self.quiet_requests.remove(request_id)
+                    result["quiet"] = True
                 batch = self.reload_results.get(request_id)
                 if batch is None:
                     self.save_reply(request_id, {**result, "side": side})

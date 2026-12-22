@@ -3,7 +3,7 @@ import os
 from uuid import uuid4
 
 import mod.client.extraClientApi as clientApi
-from .local_bridge import LocalBridge
+from .local_bridge import LocalBridge, UI_INIT_SIGNAL, UI_STACK_SIGNAL, WORLD_LOADED_SIGNAL
 from .mod_ui_reload import ModUiReload
 from .world_control import install_world_control
 
@@ -15,8 +15,12 @@ class ClientDebugSystem(ClientSystem):
     def __init__(self, namespace, name):
         ClientSystem.__init__(self, namespace, name)
         self.bridge = LocalBridge("client", {"clientApi": clientApi, "system": self})
-        self.ListenForEvent(clientApi.GetEngineNamespace(), clientApi.GetEngineSystemName(),
-                            "OnLocalPlayerStopLoading", self, self.on_world_loaded)
+        self.stack_dirty = False
+        namespace, system = clientApi.GetEngineNamespace(), clientApi.GetEngineSystemName()
+        self.ListenForEvent(namespace, system, "OnLocalPlayerStopLoading", self, self.on_world_loaded)
+        self.ListenForEvent(namespace, system, "UiInitFinished", self, self.on_ui_initialized)
+        self.ListenForEvent(namespace, system, "PushScreenEvent", self, self.on_stack_changed)
+        self.ListenForEvent(namespace, system, "PopScreenAfterClientEvent", self, self.on_stack_changed)
         self.ui_reload_events = None
         self.mod_ui_reload = ModUiReload(self.bridge.dir)
         if self.bridge.dir and self.bridge.token:
@@ -40,9 +44,30 @@ class ClientDebugSystem(ClientSystem):
             pass
 
     def on_world_loaded(self, _event):
+        self.write_signal(WORLD_LOADED_SIGNAL)
         print("[HaTest] WorldLoaded")
 
+    def on_ui_initialized(self, _event):
+        self.write_signal(UI_INIT_SIGNAL)
+        self.stack_dirty = True
+
+    def on_stack_changed(self, _event):
+        self.stack_dirty = True
+
+    def write_signal(self, name, value=b"1"):
+        if not self.bridge.dir or not self.bridge.token:
+            return False
+        try:
+            with open(os.path.join(self.bridge.dir, name), "wb") as stream:
+                stream.write(value)
+            return True
+        except (IOError, OSError):
+            return False
+
     def Update(self):
+        if self.stack_dirty:
+            # 将同一帧中的栈变化合并，回调退出后再通知桌面读取。
+            self.stack_dirty = not self.write_signal(UI_STACK_SIGNAL, uuid4().hex.encode("ascii"))
         self.bridge.poll()
         self.mod_ui_reload.update()
 
@@ -52,6 +77,7 @@ class ClientDebugSystem(ClientSystem):
                 self.ui_reload_events.UnListenForEngineClient(UI_RELOAD_EVENT, self, self.on_ui_reloaded)
         finally:
             try:
+                self.bridge.clear_client_signals()
                 self.bridge.destroy()
             finally:
                 self.UnListenAllEvents()

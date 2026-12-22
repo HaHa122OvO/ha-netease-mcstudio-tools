@@ -1,12 +1,11 @@
 """把作品内保存的 JSON UI 渲染为 PNG。"""
-from io import BytesIO
 import re
 
 from json_ui_editor.layout import layout
 from json_ui_editor.model import UiProject
 from json_ui_editor.preview import render_preview
 
-from .structure_images import save_png
+from .structure_images import image_bytes, save_png
 from .structure_project_io import project_path
 
 
@@ -90,9 +89,7 @@ def render_json_ui(project, args):
     image = render_preview(frames, assets, record.pack, dimensions, scale, background)
     result = {"path": path.relative_to(folder).as_posix(), "root": key, "width": image.width,
               "height": image.height, "controls": len(frames), "warnings": assets.warnings}
-    with BytesIO() as stream:
-        image.save(stream, "PNG")
-        result["image_png"] = png = stream.getvalue()
+    result["image_png"] = png = image_bytes(image)
     if "output" in args:
         result["output"] = save_png(args["output"], png, overwrite)
     return result

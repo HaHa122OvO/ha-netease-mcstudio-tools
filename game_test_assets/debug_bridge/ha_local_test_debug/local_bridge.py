@@ -13,6 +13,10 @@ from .script_output import as_unicode, output_fields, run_script
 
 EVENT_ACTIONS = ("listen_event", "unlisten_event", "list_event_listeners", "get_event_log")
 RENDER_RELOAD_APIS = {"reload_materials": "ReloadAllMaterials", "reload_shaders": "ReloadAllShaders"}
+UI_INIT_SIGNAL = "client.ui-initialized"
+UI_STACK_SIGNAL = "client.ui-stack"
+WORLD_LOADED_SIGNAL = "client.world-loaded"
+CLIENT_SIGNALS = (UI_INIT_SIGNAL, UI_STACK_SIGNAL, WORLD_LOADED_SIGNAL)
 _RELOAD_LOCK = RLock()
 _RELOADED = {}
 
@@ -30,10 +34,19 @@ class LocalBridge(object):
         self.result = os.path.join(self.dir, side + ".result")
         self.tagging_logs = False
         if self.dir and self.token:
+            self.clear_client_signals()
             with open(self.ready, "w") as stream:
-                stream.write("7")
+                stream.write("8")
             python_log.acquire()
             self.tagging_logs = True
+
+    def clear_client_signals(self):
+        if self.side == "client" and self.dir and self.token:
+            for name in CLIENT_SIGNALS:
+                try:
+                    os.remove(os.path.join(self.dir, name))
+                except OSError:
+                    pass
 
     def respond(self, request_id, success, value, data=None, quiet=False, output=None):
         result = {"request_id": request_id, "success": success, "message": as_unicode(value)[:65536]}

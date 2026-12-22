@@ -292,7 +292,8 @@ class JsonUiEditor(widgets.Frame):
                  width=1, anchor="w").pack(side="left", fill="x", expand=True)
         for label, action in reversed((
             ("撤销", self.undo), ("重做", self.redo), ("预览绑定", self.edit_bindings), ("播放动画", self.play),
-            ("取测试画面", self.capture), ("保存并重载游戏", self.save_reload), ("保存", self.save),
+            ("游戏内 UI 调试…", self.inspect_runtime_ui), ("取测试画面", self.capture),
+            ("保存并重载游戏", self.save_reload), ("保存", self.save),
         )):
             button(toolbar, label, action).pack(side="right", padx=2)
         work = widgets.PanedWindow(self, bg=BG, sashwidth=7, bd=0)
@@ -1806,6 +1807,20 @@ class JsonUiEditor(widgets.Frame):
                 return session
         return None
 
+    def inspect_runtime_ui(self):
+        session = self.matching_session()
+        if session is None:
+            self.status.set("请启动当前作品的本地调试测试，进入存档后再打开 UI 调试")
+            return
+        from json_ui_editor.runtime_dialog import open_runtime_ui
+
+        key = self.root_var.get().split("@", 1)[0]
+        preferred = None
+        if key and self.data is not None:
+            namespace = self.assets.namespace(self.document.record.path, self.data)
+            preferred = f"{namespace}.{key}"
+        open_runtime_ui(self.winfo_toplevel(), session, preferred)
+
     def save_reload(self):
         if self.busy or not self.save():
             return
@@ -1814,6 +1829,12 @@ class JsonUiEditor(widgets.Frame):
             self.status.set("界面已保存。当前作品没有可同步的本地调试会话。")
             return
         from game_testing.ui_reload import reload_game_ui
+        from game_testing.debug import require_ui_initialized
+        try:
+            require_ui_initialized(session)
+        except ValueError as error:
+            self.status.set(f"界面已保存。{error}")
+            return
         self.background("正在同步界面并等待游戏重载…", "status", lambda: reload_game_ui(session)["message"])
 
     def capture(self):

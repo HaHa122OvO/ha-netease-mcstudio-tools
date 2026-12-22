@@ -4,7 +4,7 @@
 
 ## 下载与运行
 
-1. 打开 [GitHub Releases](https://github.com/HaHa122OvO/ha-netease-mcstudio-tools/releases)，在对应版本的 **Assets** 中下载公开版 Windows EXE。
+1. 在对应版本的 **Assets** 中下载公开版 Windows EXE。需要构建或查看实现时，可下载同一版本的源码 ZIP。 [GitHub Releases](https://github.com/HaHa122OvO/ha-netease-mcstudio-tools/releases)
 2. 双击运行，进入「作品库」。如果没有自动找到作品，手动选择 `MCStudioDownload` 下载目录。有多个账号时，可在作品库切换。
 3. 从作品的菜单进入「编辑模组」或「启动游戏测试」。模组编辑区可切换到「JSON UI」和「结构预览」。
 
@@ -46,6 +46,18 @@
 - **游戏测试**使用本机安装的网易 Minecraft Studio 和游戏开发端。可以在「游戏日志」查看测试输出。退出当前存档后，可通过「加入游戏」选择同一游戏数据目录下的其他存档。
 - **本机 MCP**在「开发工具」中启用，再从「MCP 连接配置」复制 JSON 或 TOML。MCP 客户端可查询作品、读写游戏文件，以及渲染 JSON UI、结构和模型。补全 Python 包使用 `complete_python_packages`，传入作品 ID，加上 `preview: true` 可预览。
 - **执行 Python**可以运行本地脚本并查看输出。性能监测的 Tracy 采样需要本机的 `tracy-capture.exe` 和 `tracy-csvexport.exe`，可把所在目录加入 PATH，或设置 `MCSTUDIO_TRACY_DIR`。 [Tracy Profiler 0.11.1](https://github.com/wolfpld/tracy/releases/tag/v0.11.1)
+- **Python 静态检查**支持单个 Python 2.7 脚本、文件夹和 ZIP。可在开发工具使用，也可通过命令行 `pylint` 和 MCP 的 `check_python_pylint` 调用。 [环境配置和检查模式](PYLINT_TOOLS.md)
+
+### 游戏内 UI 调试
+
+启用本地调试并进入测试存档后，游戏日志会显示加载阶段。收到 `UiInitFinished` 后可打开「游戏内 UI 调试」或重载 JSON UI。
+
+- 调试器是独立窗口。控件树可展开嵌套控件，并随游戏界面入栈、出栈刷新。
+- 选中控件后可修改可见性、尺寸、位置、层级或文本等受支持的属性。也可删除运行时控件，或弹出当前栈顶界面。这些操作作用于当前测试会话。
+- 鼠标点选可在游戏窗口识别控件。关闭点选时，点击由游戏接收。红框粗细可用滑块调节。
+- 命令行提供 `game inspect-json-ui`、`game set-json-ui`、`game remove-ui-control`、`game pop-top-ui` 和 `game reload-json-ui`。MCP 提供相应操作。
+
+离线 JSON UI 可通过 MCP 导出为图片。实体模型渲染支持传入实体列表进行批量导出。 [模型渲染和命令行说明](MODEL_TOOLS.md)
 
 从命令行测试指定地图可运行：
 

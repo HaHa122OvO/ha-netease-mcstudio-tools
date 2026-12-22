@@ -12,51 +12,13 @@ from bedrock_ui.qt_api import pil_pixmap, ui as widgets
 from bedrock_ui.qt_core import Qt
 from bedrock_ui.theme import CARD, FIELD, INK, MUTED
 from bedrock_ui.widgets import button, checkbox, dropdown, text_input
-from desktop_tools.blockbench.operations import output_lock
+from desktop_tools.entity_images import export_entity_png, preview_inputs
 from desktop_tools.model_tools import invoke
-from desktop_tools.structure_images import image_bytes, save_png
-from structure_preview.models import ModelCatalog
-from structure_preview.scene import GAME_ROOT, json_file
-from .documents import linked
 from .editor import EditorDialog
 
 
 MODEL_ERRORS = (OSError, ValueError, TypeError, KeyError, IndexError, OverflowError, RecursionError, ImportError,
                 Image.DecompressionBombError)
-
-
-def preview_inputs(assets, resource_packs, record, description):
-    """解析静态几何和贴图，优先使用当前实体所在的资源包。"""
-    from desktop_tools.blockbench.model_renderer import _geometry
-
-    controllers = {}
-    for name in description.get("render_controllers", ()):
-        if isinstance(name, str) and (path := assets.definition_path("render_controllers", name, record.pack)):
-            value = json_file(path).get("render_controllers", {}).get(name)
-            if isinstance(value, dict):
-                controllers[name] = value
-                break
-    entity = ModelCatalog(clients={record.identifier: description}, controllers=controllers).describe(record.identifier)
-    geometry_name = entity["geometry"]
-    path = assets.definition_path("geometry", geometry_name, record.pack) if isinstance(geometry_name, str) else None
-    if path is None:
-        raise ValueError(f"找不到实体几何 · {geometry_name or '未配置'}")
-    geometry = _geometry(json_file(path), geometry_name)
-    name = entity["texture"]
-    texture = Path(name.replace("\\", "/")) if isinstance(name, str) and name else None
-    if not texture or texture.is_absolute() or ".." in texture.parts or ":" in str(texture):
-        raise ValueError("实体的纹理路径无效")
-    packs = dict.fromkeys((record.pack, *resource_packs, GAME_ROOT / "vanilla_netease",
-                           GAME_ROOT / "vanilla", GAME_ROOT / "vanilla_base"))
-    suffixes = ("",) if texture.suffix.lower() in {".png", ".tga", ".jpg", ".jpeg"} else (".png", ".tga", ".jpg", ".jpeg")
-    for pack in packs:
-        for suffix in suffixes:
-            path = pack / (str(texture) + suffix)
-            if path.is_file() and not linked(path) and path.resolve().is_relative_to(pack.resolve()):
-                with Image.open(path) as image:
-                    art = image.convert("RGBA")
-                return geometry, art, f"{entity['geometry']} · {name}", path
-    raise ValueError(f"找不到实体贴图 · {name or '未配置'}")
 
 
 class EntityModelPreview(EditorDialog):
@@ -233,13 +195,8 @@ class EntityModelPreview(EditorDialog):
 
         def work():
             try:
-                from desktop_tools.blockbench.model_renderer import render_model
-
-                if target.resolve() == source_texture.resolve():
-                    raise ValueError("请为输出选择不同于原贴图的文件")
-                with output_lock(target):
-                    image = render_model(geometry, [texture], yaw=yaw, pitch=pitch, size=1024, accelerate=True)
-                    save_png(filename, image_bytes(image), overwrite=True)
+                export_entity_png(geometry, texture, source_texture, target,
+                                  yaw=yaw, pitch=pitch, size=1024, overwrite=True)
             except (*MODEL_ERRORS, MemoryError) as error:
                 result.put(f"导出失败 · {error}")
             else:

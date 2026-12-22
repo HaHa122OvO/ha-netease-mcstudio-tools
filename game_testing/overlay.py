@@ -249,7 +249,7 @@ class GameOverlay:
             button = themed.Button(self.panel, text=label, takefocus=False,
                                 command=lambda selected=action: self.tab.send("client", selected) if self.tab else None)
             button.pack(fill="x", pady=(0, 4))
-            self.commands.append(button)
+            self.commands.append((action, button))
         themed.Button(self.panel, text="查看日志", command=self.open_logs, takefocus=False).pack(fill="x", pady=(0, 4))
         self.position_button = themed.Button(self.panel, command=self.toggle_positions, takefocus=False)
         self.position_button.pack(fill="x")
@@ -405,10 +405,10 @@ class GameOverlay:
         self.key_down = False
 
     def update_status(self):
-        available = any(side == "client" and not button.instate(("disabled",))
-                        for side, button in self.tab.debug_actions)
-        state = ("!disabled",) if available else ("disabled",)
-        for button in self.commands:
+        enabled = {action for side, action, button in self.tab.debug_actions
+                   if side == "client" and not button.instate(("disabled",))}
+        for action, button in self.commands:
+            state = ("!disabled",) if action in enabled else ("disabled",)
             if not button.instate(state):
                 button.state(state)
         status = self.tab.debug_status.get()

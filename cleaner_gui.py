@@ -22,6 +22,7 @@ from work_library.library import DEFAULT_DOWNLOAD, STATE, ProjectLibrary, previe
 from work_library.project_commands import LIBRARY_CHANGES, PROJECT_TOOLS, run_project_command
 from desktop_tools.local_mcp import LocalMcp, PORT
 from desktop_tools.mcp_config import McpConfigDialog, save_mcp_settings
+from desktop_tools.pylint_dialog import PylintDialog
 from game_testing.log import GameLogPage, game_session_info
 from game_testing.overlay import GameOverlay
 from performance.commands import PerformanceCommands
@@ -127,6 +128,8 @@ class CleanerWindow:
         icon_tooltip(count_label, "已初始化的会话 · 断开后移除，空闲 15 分钟后过期")
         toggle(mcp_row, "按钮点击音效", self.click_sound.enabled, command=self.click_sound.save).pack(side="left", padx=(14, 0))
         themed.Button(mcp_row, text="MCP 连接配置…", command=self.copy_mcp).pack(side="right")
+        themed.Button(mcp_row, text="Pylint 静态检查…",
+                      command=lambda: PylintDialog(self.window)).pack(side="right", padx=(0, 6))
         log_frame = themed.Frame(panel)
         log_frame.pack(fill="both", expand=True)
         scrollbar = themed.Scrollbar(log_frame)

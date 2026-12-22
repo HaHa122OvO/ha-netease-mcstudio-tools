@@ -4,6 +4,7 @@ import os
 import traceback
 from time import time
 
+from .local_bridge import UI_INIT_SIGNAL, WORLD_LOADED_SIGNAL
 from .script_output import as_unicode
 
 
@@ -23,6 +24,8 @@ class WorldControl(object):
         self.request = os.path.join(directory, "world.json")
         self.result = os.path.join(directory, "world.result")
         self.client_ready = os.path.join(directory, "client.ready")
+        self.world_loaded = os.path.join(directory, WORLD_LOADED_SIGNAL)
+        self.ui_initialized = os.path.join(directory, UI_INIT_SIGNAL)
         self.ready = os.path.join(directory, "world.ready")
         self.foreign = os.path.join(directory, "world.foreign")
         self.announced = False
@@ -65,8 +68,11 @@ class WorldControl(object):
     def update(self):
         if self.pending is not None:
             request_id, joining, expires = self.pending
-            if self.files.path.isfile(self.client_ready) == joining:
-                self.respond(request_id, True, u"测试存档已连接" if joining else u"已退出测试存档")
+            connected = self.files.path.isfile(self.client_ready)
+            complete = (connected and self.files.path.isfile(self.world_loaded)
+                        and self.files.path.isfile(self.ui_initialized)) if joining else not connected
+            if complete:
+                self.respond(request_id, True, u"加入游戏完成，UI 已初始化" if joining else u"已退出测试存档")
             elif self.now() >= expires:
                 self.respond(request_id, False, u"游戏未完成存档切换")
             return

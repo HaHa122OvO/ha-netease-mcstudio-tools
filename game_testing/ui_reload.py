@@ -5,6 +5,8 @@ import win32con
 import win32gui
 import win32process
 
+from game_testing.debug import require_ui_initialized
+
 
 def game_window(session):
     process = session.process
@@ -41,6 +43,8 @@ def game_window(session):
 
 
 def post_reload_shortcut(session, hwnd):
+    require_ui_initialized(session)
+
     def post(key, down):
         scan = win32api.MapVirtualKey(key, 0)
         flags = 1 | scan << 16
@@ -66,8 +70,7 @@ def post_reload_shortcut(session, hwnd):
 
 
 def reload_game_ui(session):
-    if session.debug is None:
-        raise ValueError("请启动已启用本地调试的测试会话")
+    require_ui_initialized(session)
     hwnd = game_window(session)
     result = session.debug.reload_ui(lambda: post_reload_shortcut(session, hwnd),
                                      lambda: session.process.poll() is None and session.exit_state != "closing")

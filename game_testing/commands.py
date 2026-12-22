@@ -4,6 +4,10 @@ from pathlib import Path
 
 from game_testing.debug import RENDER_RELOADS, UI_RELOAD, WORLD_ACTIONS, WORLD_SIDE
 from game_testing.log import read_session_log
+from game_testing.ui_inspector import (
+    EDITABLE_FIELDS, MAX_CHILDREN, MAX_PATH, POP_UI_TOOL, REMOVE_UI_TOOL, SET_UI_TOOL,
+    TOOL_NAME as INSPECT_UI, inspect_game_ui,
+)
 from game_testing.ui_reload import reload_game_ui
 
 FILE_LIMIT = 128 * 1024
@@ -20,7 +24,8 @@ EVENT_FIELDS = {
 EVENT_ACTIONS = ("listen_event", "unlisten_event", "list_event_listeners", "get_event_log")
 GAME_TEST_ACTIONS = {
     "read_game_test_log", "hot_reload_game_python", "reload_game_world", "execute_game_python",
-    "execute_game_python_file", "get_game_test_result", UI_RELOAD, *EVENT_ACTIONS, *RENDER_RELOADS, *WORLD_ACTIONS,
+    "execute_game_python_file", "get_game_test_result", UI_RELOAD, INSPECT_UI, SET_UI_TOOL, POP_UI_TOOL, REMOVE_UI_TOOL,
+    *EVENT_ACTIONS, *RENDER_RELOADS, *WORLD_ACTIONS,
 }
 
 
@@ -32,10 +37,28 @@ def game_tool(name, description, fields, required=(), read_only=False):
 
 
 EXTRA_GAME_TOOLS = (
-    game_tool("start_local_game", "让已退出存档的本地测试客户端加入本地存档，保留当前游戏进程",
+    game_tool("start_local_game", "让本地测试客户端加入存档。用 get_current_game_test 查看加载进度，用 get_game_test_result 查询回执",
               {"level_id": {"type": "string", "description": "存档文件夹 ID，省略时加入原测试存档"}}),
     game_tool("quit_local_game", "退出当前存档并返回游戏界面，保留当前游戏进程", {}),
-    game_tool(UI_RELOAD, "同步本地测试副本的 UI JSON，重载后恢复模组界面，并报告恢复结果", {}),
+    game_tool(UI_RELOAD, "在 UiInitFinished 后同步本地测试副本的 UI JSON，重载后恢复模组界面并报告结果", {}),
+    game_tool(INSPECT_UI, "读取本地测试客户端的 JSON UI。省略 screen 时列界面，指定 screen 后读取节点和直接子控件",
+              {"screen": {"type": "string", "maxLength": 256},
+               "path": {"type": "string", "maxLength": MAX_PATH},
+               "limit": {"type": "integer", "minimum": 1, "maximum": MAX_CHILDREN, "default": MAX_CHILDREN},
+               "offset": {"type": "integer", "minimum": 0, "default": 0}}, read_only=True),
+    game_tool(SET_UI_TOOL, "修改测试游戏里单个 JSON UI 控件的运行时属性，并返回实际值",
+              {"screen": {"type": "string", "maxLength": 256},
+               "path": {"type": "string", "maxLength": MAX_PATH},
+               "property": {"enum": list(EDITABLE_FIELDS)},
+               "value": {"anyOf": [{"type": "boolean"}, {"type": "integer"}, {"type": "string"},
+                                   {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2}],
+                         "description": "开关使用布尔值，位置和尺寸使用两个数字组成的数组，层级和顺序使用整数，文本使用字符串"}},
+              ("screen", "path", "property", "value")),
+    game_tool(POP_UI_TOOL, "在已完成 UiInitFinished 的测试客户端通过 PopTopUI 弹出当前栈顶的一层界面", {}),
+    game_tool(REMOVE_UI_TOOL, "删除指定测试界面中的一个运行时子控件及其子树",
+              {"screen": {"type": "string", "maxLength": 256},
+               "path": {"type": "string", "maxLength": MAX_PATH}},
+              ("screen", "path")),
     *(game_tool(action, f"同步资源包后在本地测试客户端{label}", {}) for action, label in RENDER_RELOADS.items()),
     game_tool("execute_game_python_file", "在本地测试游戏里执行菜单所在机器上的 Python 2.7 文件，支持源码编码声明，最大 128 KiB",
               {"side": SIDE, "path": {"type": "string"}, "capture_output": CAPTURE_OUTPUT}, ("side", "path")),
@@ -101,13 +124,27 @@ def run_game_test_action(session, name, args, *, closing=False):
         request_id = args.get("request_id")
         if session.debug is None or not isinstance(request_id, str) or not request_id:
             raise ValueError("请提供已启用调试的会话和 request_id")
-        return session.debug.get_reply(request_id)
+        reply = session.debug.get_reply(request_id)
+        if (session.debug.pending.get(WORLD_SIDE) == (request_id, "start_local_game")
+                and session.startup is not None):
+            return {**reply, "startup": session.startup.progress_info()}
+        return reply
     if closing or session.exit_state == "closing":
         raise ValueError("测试会话正在退出")
     if session.debug is None or session.process.poll() is not None:
         raise ValueError("请先启动仍在运行且已启用本地调试的测试会话")
     if name == UI_RELOAD:
         return reload_game_ui(session)
+    if name == INSPECT_UI:
+        return inspect_game_ui(session, screen=args.get("screen"), path=args.get("path"),
+                               offset=args.get("offset", 0), limit=args.get("limit", MAX_CHILDREN))
+    if name == SET_UI_TOOL:
+        return inspect_game_ui(session, screen=args.get("screen"), path=args.get("path"),
+                               edit=(args.get("property"), args.get("value")))
+    if name == POP_UI_TOOL:
+        return inspect_game_ui(session, pop_top=True)
+    if name == REMOVE_UI_TOOL:
+        return inspect_game_ui(session, screen=args.get("screen"), path=args.get("path"), remove=True)
     side, code, options = "client", "", {}
     if name in ("hot_reload_game_python", "reload_game_world"):
         action = "reload" if name == "hot_reload_game_python" else "restart"
@@ -140,6 +177,8 @@ def run_game_test_action(session, name, args, *, closing=False):
             options["capture_output"] = True
     request_id = session.debug.send(side, action, code, **options)
     reply = {"status": "submitted", "request_id": request_id}
+    if action == "start_local_game" and session.startup is not None:
+        reply["startup"] = session.startup.progress_info()
     if capture_output or action in (*EVENT_ACTIONS, "execute_file", "reload", *RENDER_RELOADS):
         reply = session.debug.get_reply(request_id, wait=2.5)
     return {"id": session.world.name, "side": "both" if action == "reload" else side,
