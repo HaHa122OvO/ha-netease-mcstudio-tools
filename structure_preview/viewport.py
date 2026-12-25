@@ -2,7 +2,7 @@
 import ctypes as c
 from contextlib import contextmanager
 from ctypes import wintypes as w
-from math import hypot, sqrt
+from math import hypot, radians, sqrt, tan
 
 import pywintypes
 import win32api
@@ -44,6 +44,7 @@ def graphics_api():
     bind(driver, [
         ("wglCreateContext", pointer, hd), ("wglDeleteContext", w.BOOL, pointer),
         ("wglMakeCurrent", w.BOOL, hd, pointer),
+        ("wglGetProcAddress", pointer, c.c_char_p),
         ("glViewport", None, integer, integer, integer, integer),
         ("glClearColor", None, floating, floating, floating, floating),
         ("glClear", None, uint), ("glEnable", None, uint), ("glDisable", None, uint),
@@ -51,6 +52,7 @@ def graphics_api():
         ("glDepthMask", None, c.c_ubyte),
         ("glClipPlane", None, uint, c.POINTER(double)),
         ("glMatrixMode", None, uint), ("glLoadIdentity", None),
+        ("glPushMatrix", None), ("glPopMatrix", None),
         ("glOrtho", None, *([double] * 6)), ("glFrustum", None, *([double] * 6)),
         ("glMultMatrixf", None, c.POINTER(floating)), ("glTranslatef", None, floating, floating, floating),
         ("glColor3f", None, floating, floating, floating),
@@ -107,21 +109,16 @@ class Surface:
         self.transparent.clear()
         self.centers.clear()
         for name, image in scene.materials.images.items():
-            if image.getchannel("A").getextrema() != (255, 255) and (
-                any(key in name[0].lower() for key in ("glass","water","ice","slime","honey"))
-                or len(image.getchannel("A").getcolors(3) or ()) != 2
-            ):
+            image, transparent = prepare_texture(name, image)
+            if transparent:
                 self.transparent.add(name)
-            dimensions = tuple(1 << (side-1).bit_length() for side in image.size)
-            if dimensions != image.size:
-                image = image.resize(dimensions, Image.Resampling.NEAREST)
             self.upload_texture(name, image, wrap=0x2900)
         for (name, side), vertices in scene.batches.items():
             if name in self.transparent:
                 count = len(vertices) // 5
                 self.centers[(name, side)] = tuple(sum(vertices[i::5]) / count for i in (2, 3, 4))
 
-    def upload_texture(self, key, image, *, wrap):
+    def upload_texture(self, key, image, *, wrap, pixels=None):
         texture = c.c_uint()
         self.gl.glGenTextures(1, c.byref(texture))
         self.gl.glBindTexture(0x0DE1, texture.value)
@@ -129,7 +126,7 @@ class Surface:
             self.gl.glTexParameteri(0x0DE1, parameter, 0x2600)
         for parameter in (0x2802, 0x2803):
             self.gl.glTexParameteri(0x0DE1, parameter, wrap)
-        pixels = image.tobytes()
+        pixels = image.tobytes() if pixels is None else pixels
         self.gl.glTexImage2D(0x0DE1, 0, 0x1908, *image.size, 0, 0x1908, 0x1401, pixels)
         self.textures[key] = texture.value
 
@@ -146,6 +143,19 @@ class Surface:
         if self.dc:
             self.user.ReleaseDC(self.hwnd, self.dc)
             self.dc = None
+
+
+def prepare_texture(name, image):
+    """按原版视口的透明规则和尺寸准备贴图。"""
+    alpha = image.getchannel("A")
+    transparent = alpha.getextrema() != (255, 255) and (
+        any(key in name[0].lower() for key in ("glass", "water", "ice", "slime", "honey"))
+        or len(alpha.getcolors(3) or ()) != 2
+    )
+    dimensions = tuple(1 << (side - 1).bit_length() for side in image.size)
+    if dimensions != image.size:
+        image = image.resize(dimensions, Image.Resampling.NEAREST)
+    return image, transparent
 
 
 @contextmanager
@@ -176,6 +186,9 @@ class StructureRenderer:
         self.zoom = 1.0
         self.perspective = self.transparent_background = self.show_grid = self.show_bounds = False
         self.lighting = True
+        self.eye = None
+        self.fov, self.far = 80, 64
+        self.background = (0.145, 0.165, 0.175, 1)
 
     def capture(self, width, height, angles, zoom=1.0, pan=(0.0, 0.0)):
         self.paint(width, height, *angles, zoom, pan)
@@ -186,34 +199,48 @@ class StructureRenderer:
         diameter = sqrt(sum((a-b)**2 for a, b in zip(low, high)))
         return max(1e-6, diameter * 0.58 / (min(width, height)/2) / (zoom if zoom is not None else self.zoom))
 
-    def paint(self, width, height, yaw, pitch, zoom, pan, selection=None):
+    def begin_frame(self, width, height, yaw, pitch, zoom=1.0, pan=(0, 0)):
         width, height = max(1, width), max(1, height)
         self.surface.activate()
         gl = self.surface.gl
         gl.glViewport(0, 0, width, height)
-        gl.glClearColor(0,0,0,0) if self.transparent_background else gl.glClearColor(0.145,0.165,0.175,1)
+        gl.glClearColor(0,0,0,0) if self.transparent_background else gl.glClearColor(*self.background)
         gl.glClear(0x4100)
-        scale = self.scale(width, height, zoom)
-        px, py = width * scale/2, height * scale/2
-        gx, gy = pan
-        depth = sum(self.scene.structure.size) + 100
         gl.glMatrixMode(0x1701)
         gl.glLoadIdentity()
-        distance = max(1.0, 2.8*min(px,py))
-        if self.perspective:
-            gl.glFrustum((-px-gx)/distance,(px-gx)/distance,(-py-gy)/distance,(py-gy)/distance,1,depth*4)
+        if self.eye is not None:
+            near = 0.05
+            x = near * tan(radians(self.fov / 2))
+            y = x * height / width
+            gl.glFrustum(-x, x, -y, y, near, self.far)
         else:
-            gl.glOrtho(-px-gx,px-gx,-py-gy,py-gy,-depth,depth)
+            scale = self.scale(width, height, zoom)
+            px, py = width * scale / 2, height * scale / 2
+            gx, gy = pan
+            depth = sum(self.scene.structure.size) + 100
+            distance = max(1.0, 2.8 * min(px, py))
+            if self.perspective:
+                gl.glFrustum((-px-gx)/distance,(px-gx)/distance,(-py-gy)/distance,(py-gy)/distance,1,depth*4)
+            else:
+                gl.glOrtho(-px-gx,px-gx,-py-gy,py-gy,-depth,depth)
 
         gl.glMatrixMode(0x1700)
         gl.glLoadIdentity()
-        if self.perspective:
+        if self.perspective and self.eye is None:
             gl.glTranslatef(0,0,-distance)
         right, up, toward = camera_axes(yaw, pitch)
         matrix = [value for i in range(3) for value in (right[i], up[i], toward[i], 0)] + [0, 0, 0, 1]
         gl.glMultMatrixf((c.c_float * 16)(*matrix))
-        low, high = self.scene.bounds
-        gl.glTranslatef(*(-(a+b)/2 for a, b in zip(low, high)))
+        if self.eye is None:
+            low, high = self.scene.bounds
+            gl.glTranslatef(*(-(a+b)/2 for a, b in zip(low, high)))
+        else:
+            gl.glTranslatef(*(-value for value in self.eye))
+        return right, up, toward
+
+    def paint(self, width, height, yaw, pitch, zoom, pan, selection=None):
+        _, _, toward = self.begin_frame(width, height, yaw, pitch, zoom, pan)
+        gl = self.surface.gl
         if self.section:
             axis, coordinate = self.section
             plane = (c.c_double * 4)(0, 0, 0, coordinate + 0.00001)
@@ -263,17 +290,24 @@ class StructureRenderer:
                 gl.glEnd()
 
 
-    def draw_batch(self, key, vertices):
+    def bind_material(self, key):
         name, side = key
         gl = self.surface.gl
         if name:
             gl.glEnable(0x0DE1)
             gl.glBindTexture(0x0DE1, self.surface.textures[name])
-            tone = SHADES[side%6] * (1-0.09*(side//6)) if self.lighting and len(name)==2 else 1.0
+            brightness, face = divmod(side, 30)
+            tone = SHADES[face % 6] * (1 - 0.09 * (face // 6)) if self.lighting and len(name) == 2 else 1.0
+            if self.lighting and brightness:
+                tone *= max(0.10, (16 - brightness) / 16)
             gl.glColor3f(tone, tone, tone)
         else:
             gl.glDisable(0x0DE1)
             gl.glColor3f(0.52, 0.40, 0.55)
+
+    def draw_batch(self, key, vertices):
+        self.bind_material(key)
+        gl = self.surface.gl
         gl.glInterleavedArrays(0x2A27, 0, vertices.buffer_info()[0])
         gl.glDrawArrays(0x0007, 0, len(vertices)//5)
 

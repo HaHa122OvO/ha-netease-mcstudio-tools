@@ -16,7 +16,7 @@ import threading
 from time import monotonic
 from bedrock_ui.qt_api import ui as widgets
 from bedrock_ui.qt_api import font, themed
-from bedrock_ui.qt_core import G
+from bedrock_ui.qt_core import C, G
 from bedrock_ui.qt_text import PlainText
 
 import ntsecuritycon
@@ -667,7 +667,7 @@ class LogTab:
                                 command=lambda s=side, a=action: self.send(s, a))
             button.pack(side="left", padx=(0, 5))
             self.debug_actions.append((side, action, button))
-        self.inspector = themed.Button(reload_row, text="游戏内 UI 调试…", state="disabled",
+        self.inspector = themed.Button(reload_row, text="UI调试", state="disabled",
                                   style="GameLog.TButton", command=self.inspect_ui)
         self.inspector.pack(side="left", padx=(0, 5))
         self.auto_button = themed.Checkbutton(execute_row, text="自动热更", variable=self.automatic_reload,
@@ -790,7 +790,8 @@ class LogTab:
             pass
         else:
             self.sending = False
-            self.debug_status.set(update or "等待游戏响应…")
+            if update or debug.pending:
+                self.debug_status.set(update or "等待游戏响应…")
         ui_ready = "client" in connected and debug.ui_initialized()
         for side, action, button in self.debug_actions:
             available = (side in connected and not self.sending and side not in debug.pending
@@ -815,6 +816,13 @@ class LogTab:
             if not control.instate((state,)):
                 control.state((state,))
         self.record_action_reports()
+        self.collect_debug_results()
+        if exit_code is not None:
+            debug.close()
+            self.record_action_reports()
+
+    def collect_debug_results(self):
+        debug = self.session.debug
         for side in ("client", "server", WORLD_SIDE):
             try:
                 result = debug.take_result(side)
@@ -842,9 +850,6 @@ class LogTab:
                 else:
                     self.record_debug(f"[{side}] {detail}", "INFO" if success else "ERROR")
                     self.debug_status.set("已完成" if success else "执行失败")
-        if exit_code is not None:
-            debug.close()
-            self.record_action_reports()
 
     def record_action_reports(self):
         for level, message in self.session.debug.take_action_reports():
@@ -1131,6 +1136,9 @@ class GameLogPage:
         self.placeholder.pack(anchor="w")
         self.notebook = log_notebook(panel)
         self.tabs = {}
+        self.debug_watches = {}
+        self.reply_watcher = C.QFileSystemWatcher(panel)
+        self.reply_watcher.directoryChanged.connect(self.read_debug_reply)
         self.notebook.tabCloseRequested.connect(self.close_tab)
         self.panel.after(200, self.poll)
 
@@ -1189,7 +1197,25 @@ class GameLogPage:
     def add(self, session):
         tab = LogTab(self.notebook, session)
         self.tabs[str(tab.panel)] = tab
+        if session.debug is not None:
+            directory = str(session.debug.root)
+            if self.reply_watcher.addPath(directory):
+                self.debug_watches[directory] = tab
         self.show_tab(tab)
+
+    def read_debug_reply(self, directory):
+        tab = self.debug_watches.get(directory)
+        if tab is None:
+            return
+        debug = tab.session.debug
+        if debug.closed:
+            self.unwatch_debug_replies(directory)
+        elif debug.pending:
+            tab.collect_debug_results()
+
+    def unwatch_debug_replies(self, directory):
+        if self.debug_watches.pop(directory, None) is not None:
+            self.reply_watcher.removePath(directory)
 
     def show_tab(self, tab):
         self.placeholder.pack_forget()
@@ -1210,5 +1236,7 @@ class GameLogPage:
         backlog = False
         for panel, tab in self.tabs.items():
             tab.session.poll_exit()
+            if tab.session.debug is not None and tab.session.process.poll() is not None:
+                self.unwatch_debug_replies(str(tab.session.debug.root))
             backlog |= tab.poll(panel == active)
         self.panel.after(15 if backlog else 200, self.poll)

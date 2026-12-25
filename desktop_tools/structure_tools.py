@@ -28,7 +28,7 @@ FIO = {"path":T}
 SID = {"session_id":T}
 VIEWS_SCHEMA = {"enum":list(VIEWS)}
 RENDER = {**REGION,"view":VIEWS_SCHEMA,"width":I,"height":I,"yaw":N,"pitch":N,"min_y":I,"max_y":I,
-          "hidden_blocks":{"type":"array","items":T},"texture_overrides":O,
+          "hidden_blocks":{"type":"array","items":T},"texture_overrides":O,"texture_dir":T,
           "section_axis":{"enum":["x","y","z"]},"section_coordinate":I,"animation_time":N,
           **dict.fromkeys(("show_grid","show_bounds","hide_roof","render_custom_models","render_entities","ambient_occlusion",
                            "lighting","transparent_background","overwrite","inline"),B),
@@ -112,7 +112,8 @@ CATALOG = (
     ("render_structure_layout","structure-render-layout","渲染多结构布局并检查重叠",
      render_layout,{"structures":PLACEMENTS,"check_overlap":B,"routes":A,**RENDER},("structures",)),
     ("render_structure_batch","structure-render-batch","一次渲染多张不同结构或视角的 PNG",render_batch,
-     {"items":{"type":"array","items":{"type":"object","properties":{**FIO,**RENDER},"required":["path"]}}},("items",)),
+     {"items":{"type":"array","items":{"type":"object","properties":{**FIO,**RENDER},"required":["path"]}},
+      "texture_dir":T,"views":{"type":"array","items":VIEWS_SCHEMA},"sheet":B,"sheet_output":T,"overwrite":B},("items",)),
     ("open_structure_session","structure-session-open","打开编辑会话并记录当前文件版本",sessions.open_session,FIO,("path",)),
     ("apply_structure_operations","structure-session-apply","在会话中执行批量编辑，暂不写结构源文件",
      partial(sessions.session_action,action="apply"),SESSION_OPS,("session_id","operations")),

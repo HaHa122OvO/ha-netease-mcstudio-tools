@@ -125,6 +125,7 @@ def main(argv=None):
     structure_render.add_argument("--view", choices=VIEWS)
     structure_render.add_argument("--width", type=int)
     structure_render.add_argument("--height", type=int)
+    structure_render.add_argument("--texture-dir")
     structure_render.add_argument("--yaw", type=float)
     structure_render.add_argument("--pitch", type=float)
     structure_render.add_argument("--overwrite", action="store_true", default=None)
@@ -236,7 +237,8 @@ def main(argv=None):
             options = json.loads(args.world_options.read_text(encoding="utf-8-sig")) if args.world_options else None
             launched = launch_project_test(projects, args.project, location.download, args.addon, args.player,
                                            args.game_exe, args.game_data, debug=args.debug,
-                                           pycharm_port=args.pycharm_port, world_options=options, source=args.source)
+                                           pycharm_port=args.pycharm_port, world_options=options, source=args.source,
+                                           cleanup=args.cleanup)
             print(json.dumps(game_session_info(launched), ensure_ascii=False))
             return
         project = find_project(projects, args.project)

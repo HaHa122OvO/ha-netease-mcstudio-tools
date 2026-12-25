@@ -292,7 +292,7 @@ class JsonUiEditor(widgets.Frame):
                  width=1, anchor="w").pack(side="left", fill="x", expand=True)
         for label, action in reversed((
             ("撤销", self.undo), ("重做", self.redo), ("预览绑定", self.edit_bindings), ("播放动画", self.play),
-            ("游戏内 UI 调试…", self.inspect_runtime_ui), ("取测试画面", self.capture),
+            ("UI调试", self.inspect_runtime_ui), ("取测试画面", self.capture),
             ("保存并重载游戏", self.save_reload), ("保存", self.save),
         )):
             button(toolbar, label, action).pack(side="right", padx=2)

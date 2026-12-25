@@ -30,9 +30,10 @@ from bedrock_ui.widgets import dropdown, progress, text_input
 from game_testing.startup import GameStartup, PREPARATION
 from game_testing.log import GameLogSession, LOG_ROOT, PYCHARM_ATTACH, open_game_log
 from game_testing.debug import DebugChannel, META_NAME, install_debug_pack
-from game_testing.options import DEFAULT_WORLD_TYPE, RULE_FLAGS, WORLD_CHOICES, WORLD_FLAGS, cppconfig_options
+from game_testing.options import DEFAULT_LOCAL_DEBUG, DEFAULT_WORLD_TYPE, RULE_FLAGS, WORLD_CHOICES, WORLD_FLAGS, cppconfig_options
 from game_testing.bedrock_level import configure_level, seed_number
 from game_testing.map_source import ExternalTestMap, open_test_map
+from game_testing.retained import MARKER, mark_running, retain_world
 
 ASSETS = Path(__file__).resolve().parents[1] / "game_test_assets"
 EXE_NAME = "Minecraft.Windows.exe"
@@ -105,9 +106,12 @@ def find_project(projects, identifier):
 
 
 def launch_project_test(projects, project_id, download, addon_ids=(), player="Developer", executable=None,
-                        data_root=None, debug=None, pycharm_port=PYCHARM_PORT, world_options=None, *, source=None):
+                        data_root=None, debug=None, pycharm_port=PYCHARM_PORT, world_options=None, *, source=None,
+                        cleanup=True):
     if source is not None and project_id is not None:
         raise ValueError("作品 ID 和外部地图路径只能提供一个")
+    if type(cleanup) is not bool:
+        raise ValueError("cleanup 应为布尔值")
     if not isinstance(player, str) or not player.strip() or len(player.strip()) > 64:
         raise ValueError("测试昵称应为 1 到 64 个字符")
     if not isinstance(addon_ids, (list, tuple)) or len(addon_ids) > 16:
@@ -119,13 +123,13 @@ def launch_project_test(projects, project_id, download, addon_ids=(), player="De
     if not executable:
         raise ValueError("找不到 Minecraft.Windows.exe，请在游戏测试窗口手动选择")
     if debug is None:
-        debug = source is None
+        debug = DEFAULT_LOCAL_DEBUG
     selected_map = open_test_map(Path(source)) if source is not None else nullcontext(find_project(projects, project_id))
     startup = GameStartup()
     with selected_map as project:
         return prepare_and_start_game(project, executable, data_root or default_game_data_dir(), player,
                                       [addon.folder for addon in extra], debug, pycharm_port, world_options,
-                                      startup=startup)
+                                      startup=startup, cleanup=cleanup)
 
 
 def write_json(path, data):
@@ -305,7 +309,7 @@ def add_test_packs(world, packs, startup=None):
 
 
 def prepare_game_test(project, executable, data_root, player, additional=(), debug=False,
-                      pycharm_port=PYCHARM_PORT, world_options=None, *, startup=None):
+                      pycharm_port=PYCHARM_PORT, world_options=None, *, startup=None, cleanup=True):
     executable = executable.resolve(strict=True)
     if not executable.is_file() or executable.name.casefold() != EXE_NAME.casefold():
         raise ValueError(f"请选择网易基岩版的 {EXE_NAME}")
@@ -329,9 +333,10 @@ def prepare_game_test(project, executable, data_root, player, additional=(), deb
     map_project = project.kind == "地图"
     if map_project and (not (source / "level.dat").is_file() or linked(source / "level.dat")):
         raise ValueError("地图缺少可读取的 level.dat")
-    if startup is not None:
-        startup.prepare(0, "暂存过往测试存档，等待后台删除")
-    clean_previous_test_worlds(worlds)
+    if cleanup:
+        if startup is not None:
+            startup.prepare(0, "暂存过往测试存档，等待后台删除")
+        clean_previous_test_worlds(worlds)
     if startup is not None:
         startup.prepare(0, "检查地图、游戏版本和模组清单")
     packs = collect_test_packs(additional if map_project else (source, *additional))
@@ -411,6 +416,8 @@ def prepare_game_test(project, executable, data_root, player, additional=(), deb
         staged.rename(stored)
         try:
             create_test_world_entry(final, stored)
+            if not cleanup:
+                retain_world(stored, project.name, executable)
         except (OSError, ValueError):
             try:
                 move_test_world_to_cleanup(worlds, stored)
@@ -445,12 +452,17 @@ def test_world_lock(worlds):
 
 
 def prepare_and_start_game(project, executable, data_root, player, additional, debug, pycharm_port, world_options,
-                           *, startup):
+                           *, startup, cleanup=True):
     data_root = data_root.resolve()
-    with test_world_lock(data_root / "minecraftWorlds"):
-        binary, world = prepare_game_test(project, executable, data_root, player, additional, debug,
-                                          pycharm_port, world_options, startup=startup)
-        return start_game(binary, world, project.name, startup=startup)
+    if isinstance(project, ExternalTestMap) and project.folder is None:
+        startup.prepare(0, "解压本地地图")
+        selected = open_test_map(project.source)
+    else:
+        selected = nullcontext(project)
+    with selected as source, test_world_lock(data_root / "minecraftWorlds"):
+        binary, world = prepare_game_test(source, executable, data_root, player, additional, debug,
+                                          pycharm_port, world_options, startup=startup, cleanup=cleanup)
+        return start_game(binary, world, source.name, startup=startup, cleanup=cleanup)
 
 
 def is_menu_test_world(world):
@@ -570,6 +582,8 @@ def clean_previous_test_worlds(worlds):
                 for world in directory.iterdir():
                     if not is_menu_test_world(world):
                         continue
+                    if (world / MARKER).exists() or linked(world / MARKER):
+                        continue
                     try:
                         move_test_world_to_cleanup(worlds, world)
                     except (OSError, ValueError):
@@ -636,10 +650,12 @@ def clean_world_after_game(process, world, log_path):
             logging.exception("无法记录测试存档清理失败：%s", world)
 
 
-def start_game(executable, world, name, *, startup=None):
+def start_game(executable, world, name, *, startup=None, cleanup=True):
     configuration = world / "launch_config.cppconfig"
     args = [str(executable), f"config={configuration}"]
     path = LOG_ROOT / f"{world.name}.log"
+    if path.exists():
+        path = LOG_ROOT / f"{world.name}-{uuid4().hex[:8]}.log"
     channel = None
     process = None
     try:
@@ -664,19 +680,24 @@ def start_game(executable, world, name, *, startup=None):
             process = subprocess.Popen(args, cwd=executable.parent,
                                        stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
                                        creationflags=subprocess.CREATE_NO_WINDOW, env=environment)
+        if not cleanup:
+            try:
+                mark_running(expected_test_target(world), process.pid)
+            except (OSError, ValueError):
+                logging.warning("无法保存测试进程信息：%s", world, exc_info=True)
         startup.spawned()
         return GameLogSession(name, world, path, process, channel, startup=startup)
     except Exception as error:
         if channel is not None:
             channel.close()
-        if process is None:
+        if process is None and cleanup:
             try:
                 remove_test_world(world)
             except (OSError, ValueError) as cleanup_error:
                 raise OSError(f"{error}\n测试存档清理失败：{world} · {cleanup_error}") from error
         raise
     finally:
-        if process is not None:
+        if process is not None and cleanup:
             threading.Thread(target=clean_world_after_game, args=(process, world, path), daemon=False).start()
         if getattr(sys, "frozen", False):
             ctypes.windll.kernel32.SetDllDirectoryW(sys._MEIPASS)
@@ -719,7 +740,8 @@ class GameTestDialog:
         self.executable = widgets.StringVar(value=str(executable) if executable else "")
         self.data_root = widgets.StringVar(value=data_root if isinstance(data_root, str) and data_root else str(default_game_data_dir()))
         self.player = widgets.StringVar(value=player if isinstance(player, str) else "开发测试")
-        self.debug = widgets.BooleanVar(value=debug if type(debug) is bool else not external)
+        self.debug = widgets.BooleanVar(value=debug if type(debug) is bool else DEFAULT_LOCAL_DEBUG)
+        self.cleanup = widgets.BooleanVar(value=True)
         self.pycharm_port = widgets.StringVar(value=port if isinstance(port, str) else str(PYCHARM_PORT))
         status = "每次启动会建立独立测试存档"
         if external:
@@ -753,6 +775,8 @@ class GameTestDialog:
         themed.Label(debug_row, text="PyCharm 端口").pack(side="left", padx=(8, 4))
         self.port_entry = themed.Entry(debug_row, textvariable=self.pycharm_port, width=7)
         self.port_entry.pack(side="left")
+        self.cleanup_button = themed.Checkbutton(settings, text="自动清理测试存档", variable=self.cleanup)
+        self.cleanup_button.pack(anchor="w", pady=(0, 3))
         self.update_debug_options()
         self.build_world_options(settings)
         self.restore_world_options(preferences.get("world_options"))
@@ -927,6 +951,7 @@ class GameTestDialog:
         self.busy = True
         self.launch_button.state(["disabled"])
         self.addon_table.state(["disabled"])
+        self.cleanup_button.state(["disabled"])
         self.startup = GameStartup()
         self.started_session = None
         self.dismiss_button.state(["disabled"])
@@ -947,13 +972,13 @@ class GameTestDialog:
             "world_options": world_options,
         }
         threading.Thread(target=self.run, args=(executable, Path(root), player, selected,
-                                                 debug, pycharm_port, world_options)).start()
+                                                 debug, pycharm_port, world_options, self.cleanup.get())).start()
         self.window.after(100, self.finish)
 
-    def run(self, executable, data_root, player, selected, debug, pycharm_port, world_options):
+    def run(self, executable, data_root, player, selected, debug, pycharm_port, world_options, cleanup):
         try:
             session = prepare_and_start_game(self.project, executable, data_root, player, selected, debug,
-                                             pycharm_port, world_options, startup=self.startup)
+                                             pycharm_port, world_options, startup=self.startup, cleanup=cleanup)
         except (OSError, ValueError, KeyError, TypeError) as error:
             self.results.put((None, str(error)))
         else:
@@ -978,6 +1003,7 @@ class GameTestDialog:
             self.busy = False
             self.launch_button.state(["!disabled"])
             self.addon_table.state(["!disabled"])
+            self.cleanup_button.state(["!disabled"])
             self.dismiss_button.state(["!disabled"])
             self.startup_bar.pack_forget()
             self.status.set("测试启动失败")

@@ -38,6 +38,7 @@ KINDS = {
 VECTOR_FIELDS = {"size", "position", "global_position", "min_size", "max_size"}
 DETAIL_LABELS = {"absoluteValue": "像素值", "relativeValue": "相对比例", "followType": "跟随方式", "fit": "自适应"}
 NO_ACTIVE_UI = "当前栈顶没有 UI，请先在游戏中打开要调试的界面。"
+TITLE = "UI调试"
 
 
 def active_screen(data):
@@ -80,7 +81,7 @@ def open_runtime_ui(parent, session, preferred_screen=None):
     try:
         require_ui_initialized(session)
     except ValueError as error:
-        messagebox.showinfo("游戏内 UI 调试", str(error), parent=parent)
+        messagebox.showinfo(TITLE, str(error), parent=parent)
         return
     previous = getattr(parent, "_runtime_ui_window", None)
     if previous is not None and previous.session is session:
@@ -95,14 +96,14 @@ def open_runtime_ui(parent, session, preferred_screen=None):
     def open_if_active(data, error):
         parent._runtime_ui_opening = False
         if error is not None:
-            messagebox.showwarning("游戏内 UI 调试", error, parent=parent)
+            messagebox.showwarning(TITLE, error, parent=parent)
         elif active_screen(data) is None:
-            messagebox.showinfo("游戏内 UI 调试", NO_ACTIVE_UI, parent=parent)
+            messagebox.showinfo(TITLE, NO_ACTIVE_UI, parent=parent)
         else:
             try:
                 require_ui_initialized(session)
             except ValueError as state_error:
-                messagebox.showinfo("游戏内 UI 调试", str(state_error), parent=parent)
+                messagebox.showinfo(TITLE, str(state_error), parent=parent)
             else:
                 if previous is not None:
                     previous.dismiss()
@@ -131,13 +132,15 @@ class RuntimePropertyEditor(W.QStyledItemDelegate):
 
 class RuntimeUiDialog(widgets.Toplevel):
     def __init__(self, parent, session, initial_screens, preferred_screen=None, *, stack_revision=None):
-        super().__init__(parent)
+        # 无原生所有者的顶层窗口可独立最小化，也可从任务栏切换。
+        super().__init__()
         self.owner = parent
         self.session = session
         self.preferred_screen = preferred_screen
-        self.title("游戏内 UI 调试")
+        self.title(TITLE)
         self.configure(bg=BG)
         self.setWindowFlags(Qt.Window | Qt.WindowMinMaxButtonsHint | Qt.WindowCloseButtonHint)
+        self.setWindowIcon(parent.windowIcon())
         self.minsize(580, 340)
         width = max(580, min(1060, parent.winfo_width()))
         height = max(340, min(680, parent.winfo_height()))
@@ -146,6 +149,7 @@ class RuntimeUiDialog(widgets.Toplevel):
         self.geometry(f"{width}x{height}{x:+d}{y:+d}")
         self.dismissing = False
         self.protocol("WM_DELETE_WINDOW", self.dismiss)
+        self.owner_destroy_binding = parent.bind("<Destroy>", lambda _: self.dismiss(), add="+")
         self.bind("<Destroy>", self.clear_window_reference, add="+")
         self.screen = widgets.StringVar(self)
         self.path = widgets.StringVar(self)
@@ -235,6 +239,7 @@ class RuntimeUiDialog(widgets.Toplevel):
             self.after(200, self.poll_stack)
 
     def clear_window_reference(self, _event):
+        self.owner.unbind("<Destroy>", self.owner_destroy_binding)
         if getattr(self.owner, "_runtime_ui_window", None) is self:
             self.owner._runtime_ui_window = None
 
@@ -314,7 +319,7 @@ class RuntimeUiDialog(widgets.Toplevel):
 
     def close_without_ui(self):
         parent = self.owner
-        self.dismiss(lambda: messagebox.showinfo("游戏内 UI 调试", NO_ACTIVE_UI, parent=parent))
+        self.dismiss(lambda: messagebox.showinfo(TITLE, NO_ACTIVE_UI, parent=parent))
 
     def query(self, show, **params):
         if self.busy:

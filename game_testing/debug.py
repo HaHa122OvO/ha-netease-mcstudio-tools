@@ -12,12 +12,16 @@ from threading import Condition
 from time import monotonic, time
 from uuid import uuid4
 
+import pywintypes
+import win32event
+
 from game_testing.pack_sync import TestPackSync
 from work_library.map_pack_import import linked, read_world_pack_rows
 
 PACK_NAME = "ha_local_test_debug"
 ROOT_ENV = "HA_LOCAL_TEST_DEBUG_DIR"
 TOKEN_ENV = "HA_LOCAL_TEST_DEBUG_TOKEN"
+REQUEST_EVENT_ENV = "HA_LOCAL_TEST_REQUEST_EVENT"
 META_NAME = ".ha_test_sources.json"
 FPS_ACTION = "read_fps"
 HOT_RELOAD_SIDES = ("server", "client")
@@ -28,6 +32,8 @@ WORLD_JOIN_WAIT = 600
 FOREIGN_WORLD = "world.foreign"
 RENDER_RELOADS = {"reload_materials": "重载材质", "reload_shaders": "重载 Shader"}
 UI_RELOAD = "reload_json_ui"
+UI_INSPECT_ACTION = "inspect_runtime_ui"
+BRIDGE_VERSION = 9
 UI_RELOAD_LABEL = "重载 JSON UI"
 UI_RELOAD_SIGNAL = "client.ui-reloaded"
 UI_INIT_SIGNAL = "client.ui-initialized"
@@ -150,9 +156,29 @@ class DebugChannel:
         self.replies = OrderedDict()
         self.action_reports = SimpleQueue()
         self.pending_lock = Condition()
+        self.event_prefix = f"Local\\HaDeveloperMenu.Request.{uuid4().hex}"
+        try:
+            self.request_events = {side: win32event.CreateEvent(None, False, False, f"{self.event_prefix}.{side}")
+                                   for side in HOT_RELOAD_SIDES}
+        except pywintypes.error:
+            self.request_events = {}
 
     def environment(self):
-        return dict(os.environ, **{ROOT_ENV: str(self.root), TOKEN_ENV: self.token})
+        env = dict(os.environ, **{ROOT_ENV: str(self.root), TOKEN_ENV: self.token})
+        if self.request_events:
+            env[REQUEST_EVENT_ENV] = self.event_prefix
+        else:
+            env.pop(REQUEST_EVENT_ENV, None)
+        return env
+
+    def notify_request(self, side):
+        """请求文件就绪后通知游戏，事件不可用时由游戏轮询接收。"""
+        handle = self.request_events.get(side)
+        if handle is not None:
+            try:
+                win32event.SetEvent(handle)
+            except pywintypes.error:
+                pass
 
     def foreign_world_requested(self):
         return not self.closed and (self.root / FOREIGN_WORLD).is_file()
@@ -211,6 +237,7 @@ class DebugChannel:
             if self.reclaimed:
                 return
             self.closed = True
+            self.request_events.clear()
             for _, action in self.pending.values():
                 if action in ACTION_LABELS:
                     self.action_reports.put(("ERROR", f"{ACTION_LABELS[action]}中断：测试会话已退出或关闭"))
@@ -241,10 +268,11 @@ class DebugChannel:
             valid_action = action in WORLD_ACTIONS
         else:
             valid_action = side in HOT_RELOAD_SIDES and action in (
-                "execute", "reload", "restart", FPS_ACTION, UI_RELOAD, *ADDED_ACTIONS, *RENDER_RELOADS)
+                "execute", "reload", "restart", FPS_ACTION, UI_RELOAD, UI_INSPECT_ACTION,
+                *ADDED_ACTIONS, *RENDER_RELOADS)
         if not valid_action:
             raise ValueError("无效的测试命令")
-        if action in (*RENDER_RELOADS, FPS_ACTION, UI_RELOAD) and side != "client":
+        if action in (*RENDER_RELOADS, FPS_ACTION, UI_RELOAD, UI_INSPECT_ACTION) and side != "client":
             raise ValueError("此调试操作需要在客户端运行")
         if len(code.encode("utf-8")) > 32768:
             raise ValueError("测试代码最多 32 KiB")
@@ -260,16 +288,17 @@ class DebugChannel:
                     raise ValueError("当前没有可退出的存档" if action == "quit_local_game" else "请先退出当前存档")
             elif WORLD_SIDE in self.pending:
                 raise ValueError("正在切换存档，请稍后执行调试操作")
-            if action == UI_RELOAD and not self.ui_initialized():
+            if action in (UI_RELOAD, UI_INSPECT_ACTION) and not self.ui_initialized():
                 raise ValueError(UI_WAIT_MESSAGE)
             label = {"client": "客户端", "server": "服务端", WORLD_SIDE: "存档控制"}[side]
             if not self.ready(side):
                 raise ValueError(f"测试存档的{label}尚未连接")
-            if capture_output or action in ("reload", *ADDED_ACTIONS, *RENDER_RELOADS, FPS_ACTION):
+            if capture_output or action in ("reload", *ADDED_ACTIONS, *RENDER_RELOADS, FPS_ACTION, UI_INSPECT_ACTION):
                 version = (self.root / f"{side}.ready").read_text(encoding="ascii").strip()
-                minimum = 7 if capture_output else (5 if action == "reload" else 4 if action == FPS_ACTION
-                                                    else 3 if action in RENDER_RELOADS else 2)
-                if not version.isascii() or not version.isdecimal() or not minimum <= int(version) <= 8:
+                minimum = (BRIDGE_VERSION if action == UI_INSPECT_ACTION else 7 if capture_output
+                           else 5 if action == "reload" else 4 if action == FPS_ACTION
+                           else 3 if action in RENDER_RELOADS else 2)
+                if not version.isascii() or not version.isdecimal() or not minimum <= int(version) <= BRIDGE_VERSION:
                     raise ValueError("当前测试使用旧版调试包，请重新启动游戏测试")
             if side in self.pending or path.exists():
                 raise ValueError(f"{label}的上一个请求仍在等待处理")
@@ -327,6 +356,7 @@ class DebugChannel:
                     if quiet:
                         self.quiet_requests.add(request_id)
                     temporary.replace(path)
+                    self.notify_request(side)
                     if join_offset is not None:
                         self.startup.begin_join(join_offset, requires_ui="level_id" not in options)
                 finally:
@@ -360,6 +390,7 @@ class DebugChannel:
         try:
             temporary.write_text(json.dumps(request), encoding="utf-8")
             temporary.replace(path)
+            self.notify_request("client")
         finally:
             temporary.unlink(missing_ok=True)
 
@@ -433,7 +464,7 @@ class DebugChannel:
             version = (self.root / "client.ready").read_text(encoding="ascii").strip()
             copied, removed, _ = self.pack_sync.sync(cancelled=lambda: not active(), ui_only=True)
             restoration = None
-            if version in ("6", "7", "8"):
+            if version in ("6", "7", "8", "9"):
                 restoration = self._reload_with_restore(request_id, trigger, active)
                 confirmed = restoration.get("confirmed", False)
             else:
@@ -492,6 +523,7 @@ class DebugChannel:
                 for side in HOT_RELOAD_SIDES:
                     staged[side].replace(paths[side])
                     published.add(side)
+                    self.notify_request(side)
         except Exception as error:
             with self.pending_lock:
                 for side in reserved:

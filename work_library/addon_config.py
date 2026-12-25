@@ -5,7 +5,7 @@ from bedrock_ui.qt_api import ui as widgets
 from bedrock_ui.qt_api import themed
 from uuid import UUID
 
-from game_testing.bedrock_level import renamed_level
+from game_testing.bedrock_level import edited_world_settings, read_world_settings
 from work_library.addon_uuid import commit_configuration, read_document, uuid_edits
 from work_library.map_pack_import import KINDS, discover_packs, display_version, linked, world_lists
 from bedrock_ui.theme import HIGHLIGHT
@@ -89,7 +89,7 @@ def apply_version_upgrades(project, selected, edits):
                 edits[path] = original, rows
 
 
-def save_addon_configuration(project, rename, selected, randomize):
+def save_addon_configuration(project, rename, selected, randomize, *, settings=None, rules=None):
     if linked(project):
         raise ValueError("无法修改链接工程的配置")
     project = project.resolve(strict=True)
@@ -117,7 +117,7 @@ def save_addon_configuration(project, rename, selected, randomize):
             raise ValueError("地图缺少可修改的 level.dat")
         if map_save:
             original = level.read_bytes()
-            updated = renamed_level(original, rename)
+            updated = edited_world_settings(original, settings or {}, rules or {}, rename)
             if original != updated:
                 edits[level] = original, updated
             title = project / "levelname.txt"
@@ -140,9 +140,33 @@ def save_addon_configuration(project, rename, selected, randomize):
             metadata = {"UID": project.name, "Name": rename, "Type": 1,
                         "UpdateTime": datetime.now().strftime("%m/%d/%Y %H:%M:%S")}
             edits[project / "work.mcscfg"] = None, metadata
+    if rename is None and (settings is not None or rules is not None):
+        if not is_map_save(project):
+            raise ValueError("地图缺少可修改的 level.dat")
+        level = project / "level.dat"
+        original = level.read_bytes()
+        updated = edited_world_settings(original, {} if settings is None else settings,
+                                        {} if rules is None else rules)
+        if original != updated:
+            edits[level] = original, updated
     documents = [(path, original, data) for path, (original, data) in edits.items()]
     return commit_configuration(project, documents, backup_parent=project.parent / ".ha-addon-config-backups",
                                 create_backup=not randomize)
+
+
+def get_map_settings(project):
+    if not is_map_save(project):
+        raise ValueError("地图缺少可读取的 level.dat")
+    return read_world_settings((project / "level.dat").read_bytes())
+
+
+def set_map_settings(project, *, settings=None, rules=None, name=None):
+    if name is not None:
+        if not isinstance(name, str) or not 1 <= len(name.strip()) <= 80 or any(ord(c) < 32 for c in name):
+            raise ValueError("作品名称应为 1 到 80 个字符，且不能包含控制字符")
+        name = name.strip()
+    backup = save_addon_configuration(project, name, (), False, settings=settings, rules=rules)
+    return {**get_map_settings(project), "backup": str(backup) if backup else None}
 
 
 class AddonConfigDialog(CenteredDialog):

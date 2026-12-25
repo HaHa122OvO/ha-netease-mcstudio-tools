@@ -1,6 +1,7 @@
 "基岩风格的滚动面板、列表和网格。"
 from bedrock_ui.qt_api import ui as widgets
 from bedrock_ui.qt_api import themed
+from bedrock_ui.qt_views import FormScrollArea
 
 from bedrock_ui.skin import skin_for
 from bedrock_ui.theme import ACCENT, BG, CARD, FIELD, RIM
@@ -11,15 +12,13 @@ class ScrollPanel(widgets.Frame):
 
     def __init__(self, parent, bg=BG):
         super().__init__(parent, bg=bg)
-        self.canvas = widgets.Canvas(self, bg=bg, highlightthickness=0, takefocus=False, yscrollincrement=16)
+        self.canvas = FormScrollArea(self, bg=bg, highlightthickness=0, takefocus=False)
         scrollbar = themed.Scrollbar(self, orient="vertical", command=self.canvas.yview)
         scrollbar.pack(side="right", fill="y")
         self.canvas.pack(side="left", fill="both", expand=True)
         self.canvas.configure(yscrollcommand=scrollbar.set)
         self.body = widgets.Frame(self.canvas, bg=bg)
-        tag = self.canvas.create_window(0, 0, window=self.body, anchor="nw")
-        self.canvas.bind("<Configure>", lambda event: self.canvas.itemconfigure(tag, width=event.width))
-        self.body.bind("<Configure>", lambda _: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
+        self.canvas.set_form(self.body)
         self.canvas.bind("<MouseWheel>", self.wheel)
         self.body.bind("<MouseWheel>", self.wheel)
 

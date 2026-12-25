@@ -74,10 +74,43 @@ def load_tile(path, tint, revision):
     return image
 
 
+def vanilla_packs():
+    """查找 MCStudio 已安装版本的原版资源包，优先使用现有默认资源。"""
+    names = ("vanilla_netease", "vanilla", "vanilla_base")
+
+    def packs(root):
+        return tuple(pack for name in names if (pack := root / name).is_dir() and not linked(pack))
+
+    game = GAME_ROOT.parents[2]
+    configured = packs(GAME_ROOT)
+    if configured or not game.is_dir():
+        return configured
+
+    def version(path):
+        return tuple(int(part) for part in path.name.split(".") if part.isdecimal())
+
+    for folder in sorted(game.iterdir(), key=version, reverse=True):
+        if folder.is_dir() and version(folder):
+            installed = packs(folder / "data" / "resource_packs")
+            if installed:
+                return installed
+    return ()
+
+
+def resolve_texture_dir(value):
+    """显式贴图目录作为资源包索引未命中时的补充。"""
+    if value is None:
+        return None
+    folder = Path(value).expanduser()
+    if linked(folder) or not folder.is_dir():
+        raise ValueError("贴图目录不存在或为目录链接")
+    return folder.resolve()
+
+
 class Materials:
-    def __init__(self, resource_packs, behavior_packs):
-        self.packs = tuple(dict.fromkeys((*resource_packs, GAME_ROOT / "vanilla_netease", GAME_ROOT / "vanilla",
-                                          GAME_ROOT / "vanilla_base")))
+    def __init__(self, resource_packs, behavior_packs, *, texture_dir=None, icon_dir=None):
+        self.extra_texture_dirs = tuple(resolve_texture_dir(path) for path in (texture_dir, icon_dir) if path is not None)
+        self.packs = tuple(dict.fromkeys((*resource_packs, *vanilla_packs())))
         self.atlas = {pack: atlas(pack) for pack in self.packs}
         self.custom = {}
         for pack in (*resource_packs, *behavior_packs):
@@ -161,6 +194,22 @@ class Materials:
                         continue
                     self.labels[material] = path.relative_to(next(pack for pack in self.packs if path.is_relative_to(pack))).as_posix()
                 return material
+        for directory in self.extra_texture_dirs:
+            for key in keys:
+                if not isinstance(key, str) or not key:
+                    continue
+                relative = Path(key).with_suffix(".png")
+                if relative.is_absolute() or ".." in relative.parts or ":" in key:
+                    continue
+                if relative.parts[0] == "textures":
+                    relative = Path(*relative.parts[1:])
+                for path in (directory / relative, directory / relative.name):
+                    if path.is_file() and not linked(path) and path.resolve().is_relative_to(directory):
+                        material = (path.as_posix(), tint)
+                        if material not in self.images:
+                            self.images[material] = load_tile(path, tint, file_stamp(path))
+                            self.labels[material] = path.relative_to(directory).as_posix()
+                        return material
         self.missing.add(block_id)
         return None
 
@@ -251,15 +300,33 @@ class Scene:
     modeled: frozenset = frozenset()
 
 
+class SceneAssets:
+    """在同一份预览资源中复用材质索引和静态模型。"""
+
+    def __init__(self, folder, texture_dir=None, icon_dir=None):
+        self.folder = folder
+        packs = tuple(_pack_roots(folder))
+        self.materials = Materials([path for path, side in packs if side == "resource_packs"],
+                                   [path for path, side in packs if side == "behavior_packs"],
+                                   texture_dir=texture_dir, icon_dir=icon_dir)
+        self.models = None
+
+    def static_models(self, animation_time, texture_overrides):
+        from .models import StaticModels, project_models
+
+        if self.models is None:
+            self.models = StaticModels(project_models(self.folder), self.materials, animation_time, texture_overrides)
+        return self.models
+
+
 def create_scene(structure, project_folder, *, render_custom_models=False, entities=(), animation_time=0,
-                 texture_overrides=None, ambient_occlusion=False):
-    packs = tuple(_pack_roots(project_folder))
-    materials = Materials([path for path, side in packs if side == "resource_packs"],
-                          [path for path, side in packs if side == "behavior_packs"])
+                 texture_overrides=None, ambient_occlusion=False, texture_dir=None, icon_dir=None, block_light=None,
+                 assets=None, chunk_interior=False):
+    assets = assets or SceneAssets(project_folder, texture_dir, icon_dir)
+    materials = assets.materials
     models = None
     if (render_custom_models and any(not item.name.startswith("minecraft:") for item in structure.palette)) or entities:
-        from .models import StaticModels, project_models
-        models = StaticModels(project_models(project_folder), materials, animation_time, texture_overrides)
+        models = assets.static_models(animation_time, texture_overrides)
     geometry = [models.block(item) if models and render_custom_models and not item.name.startswith("minecraft:") else ()
                 for item in structure.palette]
     boxes = [shape(item) for item in structure.palette]
@@ -286,7 +353,6 @@ def create_scene(structure, project_folder, *, render_custom_models=False, entit
         for block, cube in zip(structure.palette, cubes)]
     opaque = [flag and not model for flag,model in zip(opaque,geometry)]
     ids = array("i", structure.primary)
-    count = 0
     minimum, maximum = list(structure.size), [0, 0, 0]
     batches = defaultdict(lambda: array("f"))
     for i, index in enumerate(ids):
@@ -296,21 +362,42 @@ def create_scene(structure, project_folder, *, render_custom_models=False, entit
     face_count = 0
     sx, sy, sz = structure.size
     stride = sy * sz
-    for i, index in enumerate(ids):
-        if index < 0:
-            continue
+    count = len(ids) - ids.count(-1)
+    if opaque and (len(ids) >= 32768 or chunk_interior) and min(structure.size) >= 3:
+        import numpy as np
+
+        grid = np.frombuffer(ids, dtype=np.int32).reshape(structure.size)
+        solid = (grid >= 0) & np.asarray(opaque, dtype=bool)[grid]
+        covered = np.zeros(grid.shape, dtype=bool)
+        covered[1:-1, 1:-1, 1:-1] = (
+            solid[1:-1, 1:-1, 1:-1]
+            & solid[2:, 1:-1, 1:-1] & solid[:-2, 1:-1, 1:-1]
+            & solid[1:-1, 2:, 1:-1] & solid[1:-1, :-2, 1:-1]
+            & solid[1:-1, 1:-1, 2:] & solid[1:-1, 1:-1, :-2]
+        )
+        visible_mask = (grid >= 0) & ~covered
+        if chunk_interior:
+            # 邻区留一圈供遮挡判断，边界方块仍由所属区块绘制。
+            visible_mask[[0, -1], :, :] = False
+            visible_mask[:, :, [0, -1]] = False
+        visible = map(int, np.flatnonzero(visible_mask.ravel()))
+    else:
+        visible = (i for i, index in enumerate(ids) if index >= 0)
+    for i in visible:
+        index = ids[i]
         x, y, z = position = structure.coordinate(i)
-        count += 1
         for axis, coord in enumerate(position):
             if coord < minimum[axis]:
                 minimum[axis] = coord
             if coord + 1 > maximum[axis]:
                 maximum[axis] = coord + 1
+        brightness = int(block_light[i]) if block_light is not None else 16
+        shade_group = 30 * (16 - brightness)
         if geometry[index]:
             for material, side, vertices in geometry[index]:
                 for u,v,x,y,z in vertices:
                     vertex = (x+position[0],y+position[1],z+position[2])
-                    batches[(material,side)].extend((u,v,*vertex))
+                    batches[(material,side + shade_group)].extend((u,v,*vertex))
                     for axis,coord in enumerate(vertex):
                         minimum[axis] = min(minimum[axis],coord)
                         maximum[axis] = max(maximum[axis],coord)
@@ -333,7 +420,7 @@ def create_scene(structure, project_folder, *, render_custom_models=False, entit
                         continue
                     sample = structure.index(tuple(a+b+c for a,b,c in zip(position,normal,direction)))
                     occlusion += int(sample >= 0 and ids[sample] >= 0 and opaque[ids[sample]])
-            group = batches[(faces[index][side], side+6*occlusion)]
+            group = batches[(faces[index][side], side + 6 * occlusion + shade_group)]
             for u, v, px, py, pz in layouts[side]:
                 group.extend((u, v, x+px, y+py, z+pz))
             face_count += len(boxes[index])

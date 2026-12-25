@@ -9,7 +9,8 @@ import threading
 from time import monotonic
 
 from creator_platform.mcp import PORTAL_SCHEMAS, PORTAL_TOOLS, call_portal_tool
-from game_testing.options import WORLD_OPTIONS_SCHEMA
+from game_testing.map_source import check_local_map
+from game_testing.options import DEFAULT_LOCAL_DEBUG, WORLD_OPTIONS_SCHEMA
 from game_testing.commands import CAPTURE_OUTPUT, EXTRA_GAME_TOOLS, GAME_TEST_ACTIONS
 from performance.commands import PERFORMANCE_ACTIONS, PERFORMANCE_TOOLS
 from desktop_tools.python_test import execute_local_python
@@ -81,12 +82,18 @@ TOOLS = (
      "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}, "packs_only": {"type": "boolean"}},
                      "required": ["id"]},
      "annotations": {"readOnlyHint": True}},
+    {"name": "check_local_map", "description": "按游戏测试的规则检查本机地图 ZIP、MCWORLD 或文件夹",
+     "inputSchema": {"type": "object", "properties": {
+         "path": {"type": "string", "description": "本机地图压缩包或文件夹的绝对路径"}},
+         "required": ["path"], "additionalProperties": False},
+     "annotations": {"readOnlyHint": True}},
     {"name": "launch_game_test", "description": "按作品 ID 或本机地图路径启动网易版独立测试，外部地图无需导入作品库",
      "inputSchema": {"type": "object", "properties": {"id": {"type": "string"},
                      "source": {"type": "string", "description": "地图 ZIP、MCWORLD 或文件夹的本机绝对路径"},
                      "addon_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 16},
                      "player": {"type": "string", "maxLength": 64},
-                     "debug": {"type": "boolean", "description": "是否开启本地调试，外部地图默认关闭"},
+                     "debug": {"type": "boolean", "default": DEFAULT_LOCAL_DEBUG, "description": "是否开启本地调试"},
+                     "cleanup": {"type": "boolean", "default": True, "description": "自动清理测试存档，关闭则保留"},
                      "world_options": WORLD_OPTIONS_SCHEMA}, "oneOf": [{"required": ["id"]}, {"required": ["source"]}]}},
     {"name": "list_game_tests", "description": "查询本工具界面与 MCP 启动的测试会话及日志路径",
      "inputSchema": {"type": "object", "properties": {}}, "annotations": {"readOnlyHint": True}},
@@ -280,14 +287,19 @@ class Handler(BaseHTTPRequestHandler):
                                             capture_output=args.get("capture_output", False))
             except OSError as error:
                 raise ValueError(str(error)) from error
+        if name == "check_local_map":
+            path = args.get("path")
+            if not isinstance(path, str) or not Path(path).is_absolute():
+                raise ValueError("MCP 地图来源必须是本机绝对路径")
+            return check_local_map(Path(path))
         if name == "launch_game_test":
             source = args.get("source")
             if "source" in args and (not isinstance(source, str) or not Path(source).is_absolute()):
                 raise ValueError("MCP 地图来源必须是本机绝对路径")
             try:
                 return self.server.launch_test(args.get("id"), args.get("addon_ids", []),
-                                               args.get("player", "Developer"), args.get("debug", source is None),
-                                               args.get("world_options"), source=source)
+                                               args.get("player", "Developer"), args.get("debug", DEFAULT_LOCAL_DEBUG),
+                                               args.get("world_options"), source=source, cleanup=args.get("cleanup", True))
             except (OSError, KeyError, TypeError) as error:
                 raise ValueError(str(error)) from error
         if name == "list_game_tests":

@@ -7,6 +7,7 @@ from tempfile import TemporaryDirectory
 import re
 import token
 import tokenize
+from zlib import error as CompressionError
 
 import fissix
 
@@ -26,6 +27,8 @@ def legacy_parser():
             return RefactoringTool(LEGACY_SYNTAX_FIXES)
         finally:
             fissix.CACHE_DIR = cache
+from fissix.pgen2.parse import ParseError
+from work_library.docstring_usage import DEFINITIONS, DocstringUsage
 
 COOKIE = re.compile(r"^[ \t\f]*#.*?coding[:=][ \t]*([-\w.]+)")
 
@@ -34,21 +37,42 @@ COOKIE = re.compile(r"^[ \t\f]*#.*?coding[:=][ \t]*([-\w.]+)")
 class PythonCleanup:
     comments: bool = False
     docstrings: bool = False
-    protect_docstrings: bool = True
     excluded: frozenset[str] = frozenset()
 
 
-DOCSTRING_REFERENCES = re.compile(rb"\b(?:__doc__|getdoc|register_command_effect|bind_command_function)\b")
+SOURCE_ERRORS = (SyntaxError, UnicodeError, LookupError, ParseError, tokenize.TokenError, CompressionError)
 
 
-def captures_docstrings(source):
-    return DOCSTRING_REFERENCES.search(source) is not None
+def analyze_docstring_uses(sources):
+    """解析全部输入模块，定位跨文件与跨行为包的文档读取。"""
+    trees = {}
+    failed = {}
+    parser = None
+    for path, data in sources.items():
+        try:
+            try:
+                trees[path] = ast.parse(data)
+            except SyntaxError:
+                encoding, _ = tokenize.detect_encoding(BytesIO(data).readline)
+                text = data.decode(encoding).replace("\r\n", "\n").replace("\r", "\n")
+                if parser is None:
+                    parser = legacy_parser()
+                converted = parser.refactor_string(text if text.endswith("\n") else text + "\n", path)
+                trees[path] = ast.parse(str(converted))
+        except SOURCE_ERRORS as error:
+            failed[path] = str(error)
+    analyzer = DocstringUsage(trees, {}, {})
+    return analyzer.collect(), failed
 
 
-def python3_docs(text, lines):
+def python3_docs(text, lines, keep=()):
     tree = ast.parse(text)
+    owner_paths = {tree: ()}
     for owner in ast.walk(tree):
-        if not isinstance(owner, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+        owner_path = owner_paths[owner]
+        for child in ast.iter_child_nodes(owner):
+            owner_paths[child] = owner_path + (child.name,) if isinstance(child, DEFINITIONS) else owner_path
+        if not isinstance(owner, (ast.Module, *DEFINITIONS)) or owner_path in keep:
             continue
         if ast.get_docstring(owner, clean=False) is None:
             continue
@@ -71,7 +95,7 @@ def string_expression(node, symbols):
     return bool(children) and all(string_expression(child, symbols) for child in children)
 
 
-def legacy_docs(text):
+def legacy_docs(text, keep=()):
     parser = legacy_parser()
     from fissix.pygram import python_symbols as symbols
     tree = parser.driver.parse_string(text if text.endswith("\n") else text + "\n")
@@ -85,6 +109,15 @@ def legacy_docs(text):
             module = False
         else:
             continue
+        if keep:
+            path = []
+            parent = owner
+            while parent is not None:
+                if parent.type in (symbols.funcdef, symbols.classdef):
+                    path.append(parent.children[1].value)
+                parent = parent.parent
+            if tuple(reversed(path)) in keep:
+                continue
         if statement.type != symbols.simple_stmt or not string_expression(statement.children[0], symbols):
             continue
         leaves = list(statement.children[0].leaves())
@@ -95,7 +128,7 @@ def legacy_docs(text):
         yield (first.lineno, first.column), end, module
 
 
-def strip_python_source(raw, *, comments=True, docstrings=False):
+def strip_python_source(raw, *, comments=True, docstrings=False, keep_docstrings=()):
     if not comments and not docstrings:
         return raw
     encoding, _ = tokenize.detect_encoding(BytesIO(raw).readline)
@@ -113,13 +146,13 @@ def strip_python_source(raw, *, comments=True, docstrings=False):
 
     try:
         if docstrings:
-            docs = list(python3_docs(text, lines))
+            docs = list(python3_docs(text, lines, keep_docstrings))
         else:
             ast.parse(text)
             docs = ()
         legacy = False
     except SyntaxError:
-        docs = list(legacy_docs(text))
+        docs = list(legacy_docs(text, keep_docstrings))
         legacy = True
         if not docstrings:
             docs = ()

@@ -7,6 +7,7 @@ from pathlib import Path
 from time import monotonic, sleep
 
 from desktop_tools.local_mcp import PORT
+from game_testing.map_source import check_local_map
 from game_testing.ui_inspector import (
     EDITABLE_FIELDS, MAX_CHILDREN, POP_UI_TOOL, REMOVE_UI_TOOL, SET_UI_TOOL, TOOL_NAME as INSPECT_UI,
 )
@@ -19,12 +20,16 @@ def add_launch_source(parser):
     source.add_argument("project", nargs="?", metavar="PROJECT_ID")
     source.add_argument("--source", type=Path, help="本机地图 ZIP、MCWORLD 或文件夹路径")
     parser.add_argument("--debug", action=BooleanOptionalAction, default=None,
-                        help="启用本地调试，外部地图默认关闭")
+                        help="启用本地调试，默认开启")
+    parser.add_argument("--cleanup", action=BooleanOptionalAction, default=True,
+                        help="自动清理测试存档，默认开启")
 
 
 def add_game_commands(commands):
-    game = commands.add_parser("game", help="通过已打开的菜单启动和调试游戏测试")
+    game = commands.add_parser("game", help="检查本地地图、启动和调试游戏测试")
     actions = game.add_subparsers(dest="game_command", required=True)
+    check_map = actions.add_parser("check-map", help="检查地图 ZIP、MCWORLD 或文件夹，无需启动菜单")
+    check_map.add_argument("path", type=Path)
     launch = actions.add_parser("launch", help="启动由菜单管理的游戏测试")
     add_launch_source(launch)
     launch.add_argument("--addon", action="append", default=[], metavar="PROJECT_ID",
@@ -46,7 +51,7 @@ def add_game_commands(commands):
         ("leave-world", "quit_local_game", "退出当前存档并保留游戏进程", False),
         ("reload-materials", "reload_materials", "同步资源包并重载客户端材质", False),
         ("reload-shaders", "reload_shaders", "同步资源包并重载客户端 Shader", False),
-        ("exec", "execute_game_python", "执行 Python 2.7 代码", True),
+        ("exec", "execute_game_python", "执行 Python 2.7 代码，已提供本端 clientApi 或 serverApi", True),
         ("exec-file", "execute_game_python_file", "执行本地 .py 文件", True),
         ("listen", "listen_event", "注册事件监听", True),
         ("unlisten", "unlisten_event", "取消单个或本端所有事件监听", True),
@@ -151,6 +156,8 @@ def call_menu_tool(token, name, arguments, *, port=PORT):
 
 
 def run_game_command(args):
+    if args.game_command == "check-map":
+        return check_local_map(args.path)
     try:
         settings = json.loads(STATE.with_name("mcp.json").read_text(encoding="utf-8"))
     except (OSError, ValueError) as error:
@@ -168,6 +175,8 @@ def run_game_command(args):
         arguments = dict(target, addon_ids=args.addon, player=args.player, world_options=options)
         if args.debug is not None:
             arguments["debug"] = args.debug
+        if not args.cleanup:
+            arguments["cleanup"] = False
         return request("launch_game_test", arguments)
     if args.game_command in ("list", "current"):
         name = "list_game_tests" if args.game_command == "list" else "get_current_game_test"

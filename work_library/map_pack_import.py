@@ -88,12 +88,16 @@ def read_world_pack_rows(path):
         raise ValueError(f"启用列表是链接：{path.name}")
     if not path.exists():
         return []
-    rows = json.loads(path.read_text(encoding="utf-8-sig"))
+    return parse_world_pack_rows(path.read_text(encoding="utf-8-sig"), path.name)
+
+
+def parse_world_pack_rows(text, filename):
+    rows = json.loads(text)
     # 网易客户端会把没有登记项的专用启用列表写成 JSON null。
     if rows is None:
         return []
     if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
-        raise ValueError(f"启用列表格式异常：{path.name}")
+        raise ValueError(f"启用列表格式异常：{filename}")
     return rows
 
 

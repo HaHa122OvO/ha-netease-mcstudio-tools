@@ -1,5 +1,6 @@
 "网易开发端本地游戏测试的 cppconfig 设置"
 
+DEFAULT_LOCAL_DEBUG = True
 WORLD_CHOICES = {
     "game_type": ("游戏模式", {"生存": 0, "创造": 1, "冒险": 2, "旁观": 6}),
     "difficulty": ("难度", {"和平": 0, "简单": 1, "普通": 2, "困难": 3}),

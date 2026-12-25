@@ -25,19 +25,22 @@ from fissix.pgen2.parse import ParseError
 from fissix.pgen2.tokenize import TokenError
 
 from PIL import Image, ImageOps
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QHBoxLayout, QSizePolicy
 from bedrock_ui.qt_api import pil_pixmap
-from work_library.addon_config import AddonConfigDialog, is_map_save, save_addon_configuration
+from work_library.addon_config import AddonConfigDialog, get_map_settings, is_map_save, set_map_settings
 from work_library.map_pack_import import ImportWindow, discover_packs, linked, project_pack_roots, skipped_entries
 from bedrock_ui.dialogs import CenteredDialog, ask_text, filedialog, messagebox, simpledialog
 from game_testing.launcher import GameTestDialog, find_game_versions
-from game_testing.map_source import open_test_map
+from game_testing.map_source import preview_test_map
+from game_testing.retained import clear_test_worlds, convert_test, delete_retained_test, resume_test, retained_tests
 from work_library.pack_layout import complete_pack_directories, required_pack_directories, validate_pack_directory
 from work_library.recycle_project import recycle_project
-from work_library.export_source import PythonCleanup, captures_docstrings, strip_python_source
+from work_library.export_source import PythonCleanup, analyze_docstring_uses, strip_python_source
 from work_library.python_packages import complete_python_packages
-from bedrock_ui.collections import CheckList
+from bedrock_ui.collections import CheckList, ScrollPanel
 from bedrock_ui.navigation import PageNavigation, SearchField
-from bedrock_ui.skin import PixelMenu, icon_tooltip, skin_for, texture_frame
+from bedrock_ui.skin import PixelMenu, icon_tooltip, pixel_icon, skin_for, texture_frame
 from bedrock_ui.widgets import button as menu_button, dropdown, progress, toggle
 from bedrock_ui.theme import ACCENT, BG, CARD, FIELD, INK, MUTED, PAPER, PAPER_INK, PAPER_MUTED, RIM
 
@@ -460,37 +463,22 @@ def atomic_zip(target, **options):
         partial.unlink(missing_ok=True)
 
 
-def capture_python_for_docstring_cleanup(entries, folder, clean_pyc):
-    sources = {}
-    for entry, _ in entries:
-        suffix = entry.suffix.lower()
-        if suffix == ".pyo" or suffix == ".pyc" and not clean_pyc:
-            return {}, entry.relative_to(folder).as_posix()
-        if suffix == ".py":
-            data = entry.read_bytes()
-            if captures_docstrings(data):
-                return {}, entry.relative_to(folder).as_posix()
-            sources[entry] = data
-    return sources, ""
-
-
 def export_project(project, target, include_editor, clean_python=False, *, packs_only=False, clean_pyc=False,
-                   clean_idea=None, python_cleanup=None, on_docstrings_kept=None):
+                   clean_idea=None, python_cleanup=None):
     folder = project.folder.resolve()
     if target.resolve().is_relative_to(folder):
         raise ValueError("请选择工程目录之外的导出位置")
     cleanup = python_cleanup if python_cleanup is not None else PythonCleanup(comments=clean_python)
     entries = archive_entries(project, folder, include_editor, packs_only, clean_idea=clean_idea)
-    docstrings = cleanup.docstrings
     sources = {}
-    if docstrings and cleanup.protect_docstrings:
-        # 先检查整个 ZIP，再用扫描时的同一份源码导出，避免跨包读取的文档字符串被清理。
+    protected = {}
+    unparsed = {}
+    if cleanup.docstrings:
+        # 解析和导出使用同一份源码，跨包调用也包含在扫描范围内。
         entries = tuple(entries)
-        sources, protected_by = capture_python_for_docstring_cleanup(entries, folder, clean_pyc)
-        if protected_by:
-            docstrings = False
-            if on_docstrings_kept is not None:
-                on_docstrings_kept(protected_by)
+        sources = {entry.relative_to(folder).as_posix(): entry.read_bytes()
+                   for entry, _ in entries if entry.suffix.lower() == ".py"}
+        protected, unparsed = analyze_docstring_uses(sources)
 
     skipped = []
     archive_root = Path('haha') if project.kind == '地图' else None
@@ -509,16 +497,22 @@ def export_project(project, target, include_editor, clean_python=False, *, packs
             if suffix != ".py":
                 archive.write(entry, relative)
                 continue
-            if (not cleanup.comments and not docstrings) or entry.relative_to(folder).as_posix() in cleanup.excluded:
-                if entry in sources:
-                    archive.writestr(relative.as_posix(), sources[entry])
+            source_path = entry.relative_to(folder).as_posix()
+            if source_path in cleanup.excluded or not (cleanup.comments or cleanup.docstrings):
+                if source_path in sources:
+                    archive.writestr(relative.as_posix(), sources[source_path])
                 else:
                     archive.write(entry, relative)
                 continue
 
-            data = sources[entry] if entry in sources else entry.read_bytes()
+            data = sources[source_path] if source_path in sources else entry.read_bytes()
+            if source_path in unparsed:
+                skipped.append((relative.as_posix(), unparsed[source_path]))
+                archive.writestr(relative.as_posix(), data)
+                continue
             try:
-                cleaned = strip_python_source(data, comments=cleanup.comments, docstrings=docstrings)
+                cleaned = strip_python_source(data, comments=cleanup.comments, docstrings=cleanup.docstrings,
+                                              keep_docstrings=protected.get(source_path, ()))
             except (SyntaxError, UnicodeError, LookupError, ParseError, TokenError, zlib.error) as error:
                 skipped.append((relative.as_posix(), str(error)))
                 cleaned = data
@@ -704,14 +698,50 @@ class ProjectLibrary:
         widgets.Label(footer, textvariable=self.status, bg=BG, fg=MUTED).pack(side="left")
         self.loading_bar = progress(footer, mode="indeterminate", length=95,
                                            style="Library.Horizontal.TProgressbar")
-        self.grid = widgets.Frame(panel, bg=BG, padx=16)
-        self.grid.pack(fill="both", expand=True)
+        self.library_body = widgets.Frame(panel, bg=BG)
+        self.library_body.pack(fill="both", expand=True)
+        self.retained_panel = widgets.Frame(self.library_body, bg=CARD, width=218, padx=7, pady=8)
+        self.retained_panel.pack_propagate(False)
+        self.retained_panel.pack(side="right", fill="y", padx=(0, 12))
+        retained_header = widgets.Frame(self.retained_panel, bg=CARD)
+        retained_header.pack(fill="x", pady=(0, 6))
+        self.retained_title = self.label(retained_header, "测试存档记录", 11, CARD, bold=True)
+        arrow = skin_for(retained_header).source("dropdown_chevron")[0]
+        chevron = Image.new("RGBA", arrow.size, INK)
+        chevron.putalpha(arrow.getchannel("A"))
+        self.retained_arrows = {
+            True: pil_pixmap(chevron.transpose(Image.Transpose.ROTATE_90)),
+            False: pil_pixmap(chevron.transpose(Image.Transpose.ROTATE_270)),
+        }
+        self.retained_toggle = menu_button(retained_header, "", self.toggle_retained_list,
+                                           style="InspectorTool.TButton", width=1,
+                                           image=self.retained_arrows[True])
+        self.retained_toggle.pack(side="right")
+        clear_tool = menu_button(retained_header, "", self.clear_retained_tests, style="InspectorTool.TButton",
+                                 width=1, image=pixel_icon(retained_header, "icon_trash", 16))
+        clear_tool.pack(side="right", padx=(0, 2))
+        for tool, name in ((self.retained_toggle, "收起测试存档"), (clear_tool, "清理全部测试存档")):
+            tool.setFixedSize(26, 27)
+            tool.setToolTip(name)
+            tool.setAccessibleName(name)
+        self.retained_title.pack(side="left")
+        self.retained_list = ScrollPanel(self.retained_panel, bg=CARD)
+        self.retained_list.pack(fill="both", expand=True)
+        self.retained_empty = widgets.Label(self.retained_list.body, text="暂无保留的测试存档", bg=CARD, fg=MUTED)
+        self.retained_empty.pack(pady=12)
+        self.retained_expanded = True
+        self.retained_items = ()
+        self.retained_results = Queue()
+        self.retained_scanning = False
+        self.grid = widgets.Frame(self.library_body, bg=BG, padx=16)
+        self.grid.pack(side="left", fill="both", expand=True)
         self.grid.bind("<Configure>", self.schedule_resize)
         self.empty_label = self.label(self.grid, "", 13, BG)
         threading.Thread(target=self.load_covers, daemon=True).start()
         self.window.after(80, self.show_covers)
         if scan:
             self.refresh()
+            self.window.after(150, self.poll_retained_tests)
         self.draw()
 
     @staticmethod
@@ -1077,7 +1107,7 @@ class ProjectLibrary:
         source = Path(path)
         selection = Project(source, "地图", source.name, datetime.now().astimezone(), None)
         self.start_project_task(selection, "测试本地地图", f"正在检查「{source.name}」…",
-                                open_test_map, self.finish_external_test_map, source)
+                                preview_test_map, self.finish_external_test_map, source)
 
     def finish_external_test_map(self, _selection, project):
         self.status.set(f"地图检查通过 · {project.name}")
@@ -1098,6 +1128,158 @@ class ProjectLibrary:
         self.game_test_dialog = GameTestDialog(self.window, project, next(iter(versions), None), addons,
                                                self.ui.show_game_log, game_versions=versions)
         self.active_dialog = self.game_test_dialog.window
+
+    def poll_retained_tests(self):
+        if self.library_body.isVisible():
+            self.refresh_retained_tests()
+        self.window.after(5000, self.poll_retained_tests)
+
+    def refresh_retained_tests(self):
+        if self.retained_scanning:
+            return
+        self.retained_scanning = True
+        threading.Thread(target=self.scan_retained_tests, args=(self.retained_items,), daemon=True).start()
+        self.window.after(70, self.finish_retained_scan)
+
+    def scan_retained_tests(self, previous):
+        records = retained_tests()
+        images = {}
+        if records != previous:
+            for record in records:
+                for name in ("world_icon.jpeg", "world_icon.png", "pack_icon.png"):
+                    path = record.folder / name
+                    if linked(path) or not path.is_file():
+                        continue
+                    try:
+                        with Image.open(path) as source:
+                            source.draft("RGB", (30, 30))
+                            images[record.folder] = ImageOps.fit(source.convert("RGB"), (30, 30))
+                    except (OSError, ValueError, Image.DecompressionBombError):
+                        continue
+                    break
+        self.retained_results.put((records, images))
+
+    def toggle_retained_list(self):
+        self.retained_expanded = not self.retained_expanded
+        label = "收起测试存档" if self.retained_expanded else "展开测试存档"
+        self.retained_toggle.configure(image=self.retained_arrows[self.retained_expanded])
+        self.retained_toggle.setToolTip(label)
+        self.retained_toggle.setAccessibleName(label)
+        if self.retained_expanded:
+            self.retained_panel.configure(width=218)
+            self.retained_title.pack(side="left")
+            self.retained_list.pack(fill="both", expand=True)
+        else:
+            self.retained_list.pack_forget()
+            self.retained_title.pack_forget()
+            self.retained_panel.configure(width=70)
+
+    def finish_retained_scan(self):
+        try:
+            records, images = self.retained_results.get_nowait()
+        except Empty:
+            self.window.after(70, self.finish_retained_scan)
+            return
+        self.retained_scanning = False
+        if records == self.retained_items:
+            return
+        self.retained_items = records
+        for child in self.retained_list.body.winfo_children():
+            if child is not self.retained_empty:
+                child.destroy()
+        if not records:
+            self.retained_empty.pack(pady=12)
+            return
+        self.retained_empty.pack_forget()
+        for record in records:
+            card = widgets.Frame(self.retained_list.body, bg=BG)
+            card.pack(fill="x", pady=(0, 6))
+            row = QHBoxLayout(card)
+            row.setContentsMargins(5, 5, 5, 5)
+            row.setSpacing(4)
+            thumbnail = images.get(record.folder)
+            icon = (pil_pixmap(thumbnail, master=self.window) if thumbnail is not None
+                    else pixel_icon(card, "world_glyph_color_2x", 28))
+            image = widgets.Label(card, image=icon, bg=BG)
+            row.addWidget(image)
+            details = widgets.Frame(card, bg=BG)
+            details.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+            row.addWidget(details, 1)
+            title = self.label(details, "", 9, BG, anchor="w", width=1)
+            title.configure(text=title.fontMetrics().elidedText(record.name, Qt.TextElideMode.ElideRight, 88))
+            title.pack(fill="x")
+            when = datetime.fromtimestamp(record.updated).strftime("%m-%d %H:%M")
+            seen = widgets.Label(details, text=when, bg=BG, fg=MUTED, anchor="w", width=1)
+            seen.pack(fill="x")
+            for target in (image, title, seen):
+                target.bind("<Button-1>", lambda _, record=record: self.resume_retained_test(record))
+            icon_tooltip(title, record.name)
+            menu = menu_button(card, "⋯", lambda: None, style="Icon.TButton")
+            menu.setFixedSize(27, 28)
+            menu.configure(command=lambda record=record, menu=menu: self.retained_menu(record, menu))
+            play = menu_button(card, "▶", lambda record=record: self.resume_retained_test(record),
+                               style="Icon.TButton")
+            play.setFixedSize(27, 28)
+            row.addWidget(play)
+            row.addWidget(menu)
+            for child in (image, details, play, menu):
+                child.show()
+            icon_tooltip(play, "重新进入测试存档")
+            icon_tooltip(menu, "测试存档菜单")
+            self.retained_list.bind_wheel(card)
+
+    def retained_menu(self, record, owner):
+        menu = PixelMenu(owner)
+        menu.add_command("重新进入", lambda: self.resume_retained_test(record))
+        menu.add_command("转为地图作品…", lambda: self.convert_retained_test(record))
+        menu.add_separator()
+        menu.add_command("删除…", lambda: self.delete_retained(record))
+        menu.popup(owner.winfo_rootx(), owner.winfo_rooty() + owner.winfo_height())
+
+    def delete_retained(self, record):
+        title = "删除测试存档"
+        if self.focus_active_dialog() or not self.can_start_project_task(title, require_library=False):
+            return
+        if messagebox.askyesno(title, f"永久删除测试存档「{record.name}」？", parent=self.window, default="no"):
+            self.start_project_task(record, title, f"正在删除「{record.name}」…",
+                                    delete_retained_test, self.finish_retained_cleanup, record)
+
+    def clear_retained_tests(self):
+        title = "清理全部测试存档"
+        if self.focus_active_dialog() or not self.can_start_project_task(title, require_library=False):
+            return
+        if messagebox.askyesno(title, "永久删除菜单创建的临时测试存档和已保留的测试存档？",
+                               parent=self.window, default="no"):
+            self.start_project_task(title, title, "正在清理测试存档…",
+                                    clear_test_worlds, self.finish_retained_cleanup)
+
+    def finish_retained_cleanup(self, project, result):
+        self.refresh_retained_tests()
+        if result is None:
+            self.status.set(f"已删除测试存档「{project.name}」")
+            return
+        removed, errors = result
+        status = f"已清理 {removed} 个测试存档"
+        if errors:
+            status += f"，{len(errors)} 处未能清理"
+            details = "\n".join(f"{path} · {error}" for path, error in list(errors.items())[:8])
+            messagebox.showwarning("清理全部测试存档", f"{status}\n\n{details}", parent=self.window)
+        self.status.set(status)
+
+    def resume_retained_test(self, record):
+        if self.focus_active_dialog() or not self.can_start_project_task("重新进入测试", require_library=False):
+            return
+        download = self.location.download if self.location else None
+        self.start_project_task(record, "重新进入测试", f"正在打开「{record.name}」…",
+                                resume_test, lambda _, session: self.ui.show_game_log(session), record, download)
+
+    def convert_retained_test(self, record):
+        if self.focus_active_dialog() or not self.can_start_project_task("转为地图作品"):
+            return
+        name = ask_text("转为地图作品", "地图作品名称", parent=self.window, initialvalue=record.name)
+        if name:
+            cpp = self.location.cpp
+            self.start_new_work("转为地图作品", "map", name, lambda: convert_test(cpp, record, name), False)
 
     def open_import(self, project):
         if self.focus_active_dialog():
@@ -1208,7 +1390,8 @@ class ProjectLibrary:
         self.choose_button.configure(state="normal")
         if error:
             self.draw()
-            self.status.set(f"{title}失败 · {project.name}")
+            name = getattr(project, "name", "")
+            self.status.set(f"{title}失败 · {name}" if name else f"{title}失败")
             messagebox.showerror(title, error, parent=self.window)
             return
         complete(project, result)
@@ -1241,22 +1424,125 @@ class ProjectLibrary:
         title = "地图配置"
         if self.focus_active_dialog() or not self.can_start_project_task(title):
             return
-        name = ask_text(title, "作品名称", parent=self.window, initialvalue=project.name)
-        if name is None:
-            return
-        if not 1 <= len(name.strip()) <= 80 or any(ord(char) < 32 for char in name):
-            messagebox.showerror(title, "作品名称应为 1 到 80 个字符，且不能包含换行等控制字符", parent=self.window)
-            return
-        name = name.strip()
+        from game_testing.bedrock_level import GAME_RULES, MAP_FIELDS, seed_number
+        from game_testing.options import WORLD_CHOICES
 
-        def complete(updated, backup):
-            updated.name = name
-            self.draw()
-            detail = f" · 原配置已备份至 {backup.name}" if backup is not None else ""
-            self.status.set(f"地图名称已修改为「{name}」{detail}")
+        try:
+            original = get_map_settings(project.folder)
+        except (OSError, ValueError) as error:
+            messagebox.showerror(title, str(error), parent=self.window)
+            return
+        from bedrock_ui import qt_core
 
-        self.start_project_task(project, title, f"正在保存「{name}」…", save_addon_configuration, complete,
-                                project.folder, name, (), False)
+        dialog = CenteredDialog(self.window, title)
+        dialog.frame_texture.hide()
+        dialog.configure(padx=1, pady=1, highlightthickness=1, highlightbackground=RIM)
+        owner_size = self.window.size()
+        dialog.geometry(f"{min(600, owner_size.width())}x{min(680, max(360, owner_size.height() - 70))}")
+        footer = widgets.Frame(dialog, bg=BG, padx=14, pady=9)
+        footer.pack(side="bottom", fill="x")
+        panel = ScrollPanel(dialog, bg=BG)
+        panel.pack(fill="both", expand=True, padx=14, pady=(12, 0))
+
+        def heading(label):
+            self.label(panel.body, label, 11, CARD, bold=True, padx=8, pady=6, anchor="w").pack(fill="x")
+
+        def row(label):
+            line = widgets.Frame(panel.body, bg=BG)
+            line.pack(fill="x", padx=(8, 10), pady=(4, 5))
+            self.label(line, label, 10, BG, anchor="w", width=18).pack(side="left")
+            return line
+
+        def field(label, value, options=None):
+            line = row(label)
+            if options is None:
+                control = themed.Entry(line)
+                control.insert(0, "" if value is None else str(value))
+                read = control.get
+            else:
+                choices = dict(options)
+                if value not in choices.values():
+                    choices["沿用当前值" if value is None else str(value)] = value
+                control = dropdown(line, values=tuple(choices))
+                control.set(next(text for text, code in choices.items() if code == value))
+                control.bind("<<ComboboxSelected>>", lambda _: qt_core.click_sound and qt_core.click_sound())
+                read = lambda: choices[control.get()]
+            control.pack(side="left", fill="x", expand=True)
+            return read
+
+        heading("世界设置")
+        name = field("作品名称", project.name)
+        choices = {key: WORLD_CHOICES[key][1] for key in ("game_type", "difficulty")}
+        choices["generator"] = {"旧版有限": 0, **WORLD_CHOICES["world_type"][1]}
+        world = {key: field(label, original[key], choices.get(key))
+                 for key, (_, _, label) in MAP_FIELDS.items()}
+        heading("游戏规则")
+        rules = {}
+        for key, (_, label, kind) in GAME_RULES.items():
+            previous = original["rules"].get(key)
+            if kind != 1:
+                rules[key] = field(label, previous)
+                continue
+            line = row(label)
+            state = widgets.BooleanVar(value=bool(previous))
+            control = toggle(line, "沿用存档默认值" if previous is None else "", state)
+            control.pack(side="right")
+            touched = set()
+
+            def changed(control=control, touched=touched):
+                touched.add(True)
+                control.configure(text="")
+
+            control.configure(command=changed)
+            rules[key] = lambda state=state, previous=previous, touched=touched: (
+                state.get() if touched or previous is not None else None)
+        panel.bind_wheel(panel.body)
+
+        def values(inputs, initial):
+            edits = {}
+            for key, read in inputs.items():
+                value = read()
+                if isinstance(value, str):
+                    value = value.strip()
+                    if not value:
+                        continue
+                    value = seed_number(value) if key == "seed" else int(value)
+                if value is not None and value != initial.get(key):
+                    edits[key] = value
+            return edits
+
+        def accept():
+            try:
+                settings = values(world, original)
+                updated_rules = values(rules, original["rules"])
+                edited_name = name().strip()
+                if not 1 <= len(edited_name) <= 80 or any(ord(char) < 32 for char in edited_name):
+                    raise ValueError("作品名称应为 1 到 80 个字符，且不能包含控制字符")
+            except ValueError as error:
+                messagebox.showerror(title, str(error), parent=dialog)
+                return
+            rename = edited_name if edited_name != project.name else None
+            if not (settings or updated_rules or rename):
+                dialog.dismiss()
+                return
+
+            def save():
+                return set_map_settings(project.folder, settings=settings, rules=updated_rules, name=rename)
+
+            def complete(updated, result):
+                updated.name = rename or updated.name
+                self.draw()
+                backup = result["backup"]
+                detail = f" · 已备份至 {Path(backup).name}" if backup else ""
+                self.status.set(f"已保存「{updated.name}」的地图配置{detail}")
+
+            dialog.dismiss(lambda: self.start_project_task(
+                project, title, f"正在保存「{project.name}」…", save, complete))
+
+        menu_button(footer, "取消", dialog.dismiss).pack(side="right")
+        menu_button(footer, "保存", accept, style="Action.TButton").pack(side="right", padx=(0, 8))
+        self.active_dialog = dialog
+        dialog.show()
 
     def open_addon_configuration(self, project):
         if self.focus_active_dialog():
@@ -1371,9 +1657,9 @@ class ProjectLibrary:
         try:
             backup_projects(collection, projects, target, progress.put)
         except Exception as error:
-            self.export_results.put((str(error), None, (), ""))
+            self.export_results.put((str(error), None, ()))
         else:
-            self.export_results.put((None, str(target), (), ""))
+            self.export_results.put((None, str(target), ()))
 
     def open_export(self, project):
         if self.exporting or self.pending_project is not None or self.focus_active_dialog():
@@ -1405,7 +1691,6 @@ class ProjectLibrary:
                             command=update_cleanup_default).pack(anchor="w", pady=2)
         clean_python = widgets.BooleanVar(master=dialog)
         clean_docstrings = widgets.BooleanVar(master=dialog)
-        protect_docstrings = widgets.BooleanVar(master=dialog, value=True)
         clean_pyc = widgets.BooleanVar(master=dialog)
         excluded = frozenset()
 
@@ -1423,11 +1708,10 @@ class ProjectLibrary:
             chosen = self.select_python_exclusions(dialog, paths, excluded)
             if chosen is not None:
                 excluded = chosen
-                exclude_button.configure(text=f"原样保留指定 .py 文件…（{len(excluded)}）")
+                exclude_button.configure(text=f"原样保留指定 .py 文件…（{len(chosen)}）")
 
         themed.Checkbutton(panel, text="清理 Python 注释", variable=clean_python).pack(anchor="w", pady=(12, 0))
         themed.Checkbutton(panel, text="清理 Python 文档字符串", variable=clean_docstrings).pack(anchor="w", pady=(2, 0))
-        themed.Checkbutton(panel, text="自动保护运行时文档字符串", variable=protect_docstrings).pack(anchor="w", padx=16)
         exclude_button = themed.Button(panel, text="原样保留指定 .py 文件…（0）", command=choose_exclusions)
         exclude_button.pack(anchor="w", pady=(4, 4))
         themed.Checkbutton(panel, text="清理 .pyc 文件", variable=clean_pyc).pack(anchor="w", pady=(2, 0))
@@ -1436,7 +1720,7 @@ class ProjectLibrary:
 
         def choose_destination():
             selected, omit_pyc, omit_idea = scope.get(), clean_pyc.get(), clean_idea.get()
-            cleanup = PythonCleanup(clean_python.get(), clean_docstrings.get(), protect_docstrings.get(), excluded)
+            cleanup = PythonCleanup(clean_python.get(), clean_docstrings.get(), excluded)
             dialog.dismiss(lambda: self.export(project, selected == "editor", packs_only=selected == "packs",
                                                clean_pyc=omit_pyc, clean_idea=omit_idea, python_cleanup=cleanup))
 
@@ -1501,13 +1785,6 @@ class ProjectLibrary:
                clean_idea=None, python_cleanup=None):
         if self.exporting or self.pending_project is not None:
             return
-        if python_cleanup and python_cleanup.docstrings and not python_cleanup.protect_docstrings:
-            if not messagebox.askyesno(
-                "清理文档字符串",
-                "自动保护已关闭。清理后，依赖文档字符串的命令注册和商品处理可能失效。继续导出吗？",
-                parent=self.window, default="no",
-            ):
-                return
         name = "".join(c if c not in '<>:"/\\|?*' else "_" for c in project.name).rstrip(" .")
         suffix = "-模组包.zip" if packs_only else ".zip"
         selected = filedialog.asksaveasfilename(parent=self.window, initialfile=(name or project.folder.name) + suffix,
@@ -1521,14 +1798,12 @@ class ProjectLibrary:
             self.window.after(100, self.finish_export)
 
     def run_export(self, project, target, include_editor, clean_python, **options):
-        kept = []
         try:
-            skipped = export_project(project, target, include_editor, clean_python,
-                                     on_docstrings_kept=kept.append, **options)
+            skipped = export_project(project, target, include_editor, clean_python, **options)
         except Exception as error:
-            self.export_results.put((str(error), None, (), ""))
+            self.export_results.put((str(error), None, ()))
         else:
-            self.export_results.put((None, str(target), skipped, kept[0] if kept else ""))
+            self.export_results.put((None, str(target), skipped))
 
     def finish_export(self, progress=None):
         action = "备份" if progress is not None else "导出"
@@ -1541,7 +1816,7 @@ class ProjectLibrary:
                 if current is not None:
                     self.status.set(current)
         try:
-            error, target, skipped, kept_by = self.export_results.get_nowait()
+            error, target, skipped = self.export_results.get_nowait()
         except Empty:
             self.window.after(100, self.finish_export, progress)
             return
@@ -1551,8 +1826,6 @@ class ProjectLibrary:
             messagebox.showerror(f"{action} ZIP", error, parent=self.window)
             return
         detail = f"已{action} {target}"
-        if kept_by:
-            detail += f" · 已自动保留文档字符串（{kept_by}）"
         if skipped:
             detail += f" · {len(skipped)} 个 Python 文件按原样保留"
         self.status.set(detail)

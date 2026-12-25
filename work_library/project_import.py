@@ -10,7 +10,7 @@ from work_library.project_archive import extract_archive, locate_project
 from work_library.project_creation import PROJECT_KINDS, work_name
 
 
-def import_project(cpp, source, kind, name=None):
+def import_project(cpp, source, kind, name=None, *, retained_test=False):
     from work_library.library import read_json, rewrite_copy_metadata
 
     if kind not in PROJECT_KINDS:
@@ -51,11 +51,26 @@ def import_project(cpp, source, kind, name=None):
             shutil.copytree(root, staged / "imported_pack", ignore=skipped_entries)
         else:
             def ignore(directory, names):
-                return skipped_entries(directory, names) + (["AI开发"] if Path(directory) == root else [])
+                parent = Path(directory)
+                ignored = skipped_entries(directory, names)
+                if parent == root:
+                    ignored.append("AI开发")
+                if retained_test:
+                    from game_testing.debug import META_NAME, PACK_NAME
+                    from game_testing.log import PYCHARM_ATTACH
+                    from game_testing.retained import MARKER
+
+                    if parent == root:
+                        ignored.extend((META_NAME, MARKER, PYCHARM_ATTACH, "launch_config.cppconfig"))
+                    if parent == root / "behavior_packs":
+                        ignored.append(PACK_NAME)
+                return ignored
 
             shutil.copytree(root, staged, ignore=ignore)
 
         if is_map:
+            if retained_test:
+                prepare_converted_map(root, staged, name)
             (staged / "levelname.txt").write_text(name, encoding="utf-8")
         else:
             packs = discover_packs(staged)
@@ -74,3 +89,23 @@ def import_project(cpp, source, kind, name=None):
                        "SaveBackMapPath" if is_map else "SaveBackAddOnPath": str(target)})
         staged.rename(target)
     return {"id": target.name, "name": name, "kind": label, "path": str(target)}
+
+
+def prepare_converted_map(source, staged, name):
+    """移除测试调试包的启用记录，并更新地图内显示名称。"""
+    from game_testing.bedrock_level import configure_level
+    from game_testing.debug import PACK_NAME
+    from work_library.library import read_json
+    from work_library.map_pack_import import read_world_pack_rows, world_lists
+
+    pack = source / "behavior_packs" / PACK_NAME
+    manifest = pack / "manifest.json"
+    if not linked(pack) and not linked(manifest):
+        pack_id = read_json(manifest).get("header", {}).get("uuid")
+        if isinstance(pack_id, str):
+            for path in world_lists(staged, "behavior_packs"):
+                rows = read_world_pack_rows(path)
+                filtered = [row for row in rows if str(row.get("pack_id", "")).casefold() != pack_id.casefold()]
+                if filtered != rows:
+                    stage_json(staged, path.name, filtered)
+    configure_level(staged / "level.dat", name=name)

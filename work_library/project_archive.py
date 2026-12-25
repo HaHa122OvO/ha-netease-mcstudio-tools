@@ -8,17 +8,22 @@ from zipfile import BadZipFile, ZipFile
 from work_library.map_pack_import import linked
 
 
+def archive_entries(archive):
+    """列出允许展开的条目，统一检查 ZIP 路径和链接。"""
+    for member in archive.infolist():
+        relative = PurePosixPath(member.filename.replace("\\", "/"))
+        if (relative.is_absolute() or not relative.parts or any(part == ".." or os.path.isreserved(part)
+            or ":" in part for part in relative.parts) or stat.S_ISLNK(member.external_attr >> 16)):
+            raise ValueError(f"压缩包包含不安全的路径：{member.filename}")
+        if not any(part in (".git", "__pycache__", "__MACOSX") for part in relative.parts):
+            yield relative, member
+
+
 def extract_archive(source, root):
     root.mkdir(exist_ok=True)
     try:
         with ZipFile(source) as archive:
-            for member in archive.infolist():
-                relative = PurePosixPath(member.filename.replace("\\", "/"))
-                if (relative.is_absolute() or not relative.parts or any(part == ".." or os.path.isreserved(part)
-                    or ":" in part for part in relative.parts) or stat.S_ISLNK(member.external_attr >> 16)):
-                    raise ValueError(f"压缩包包含不安全的路径：{member.filename}")
-                if any(part in (".git", "__pycache__", "__MACOSX") for part in relative.parts):
-                    continue
+            for relative, member in archive_entries(archive):
                 path = root.joinpath(*relative.parts)
                 if member.is_dir():
                     path.mkdir(parents=True, exist_ok=True)
